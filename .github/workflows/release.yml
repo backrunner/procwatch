@@ -13,6 +13,12 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            archive: tar.gz
           - os: macos-14
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -55,3 +61,29 @@ jobs:
         with:
           prerelease: ${{ contains(github.ref_name, '-alpha.') || contains(github.ref_name, '-beta.') }}
           files: dist/*
+
+  publish-npm:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+      - run: npm --prefix packages/node-support ci
+      - run: npm --prefix packages/node-support run build
+      - run: |
+          if [[ "$GITHUB_REF_NAME" == *"-alpha."* ]]; then
+            echo "NPM_TAG=alpha" >> "$GITHUB_ENV"
+          elif [[ "$GITHUB_REF_NAME" == *"-beta."* ]]; then
+            echo "NPM_TAG=beta" >> "$GITHUB_ENV"
+          else
+            echo "NPM_TAG=latest" >> "$GITHUB_ENV"
+          fi
+      - run: npm publish --provenance --tag "$NPM_TAG"
+        working-directory: packages/procwatch

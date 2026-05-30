@@ -2,7 +2,7 @@
 
 Procwatch is a Rust-first Node.js process manager for JavaScript and TypeScript projects.
 
-This repository currently contains the first MVP implementation:
+This repository currently contains the current implementation surface:
 
 - `procwatch init`
 - `procwatch validate`
@@ -25,13 +25,15 @@ This repository currently contains the first MVP implementation:
 Current implemented surface:
 
 - JavaScript/TypeScript ecosystem config loading.
+- `env_<name>` overlays, top-level runtime settings, and Procwatch/Promon environment aliases.
 - Fork mode process start/stop/restart/list.
-- Foreground supervision with restart, memory threshold, and interval restart.
+- Foreground and daemon supervision with restart backoff, memory threshold, interval, and cron restart.
 - Cluster mode through the bundled Node cluster shim.
 - Log capture, tailing, follow mode, and size-based rotation.
 - Polling watch mode.
-- User-level service definition generation.
+- macOS launchd, Linux systemd user service, and Windows SCM service registration.
 - Background daemon wrapper for `start --wait`.
 - Minimal terminal process dashboard.
-- GitHub Release and npm wrapper scaffolding.
+- SQLite-backed state persistence.
+- GitHub Release and npm wrapper channel support.
 - Stale process pruning.

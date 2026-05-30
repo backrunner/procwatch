@@ -8,6 +8,8 @@ Procwatch uses SemVer tags and npm dist-tags:
 
 The npm wrapper resolves the package version to the matching GitHub Release tag, downloads the platform archive, verifies `procwatch-v<version>-checksums.txt`, caches the native binary, and executes it.
 
+The wrapper also accepts `PROCWATCH_CHANNEL` / `PROMON_CHANNEL` as a guard for `stable`, `beta`, or `alpha`; the selected channel must match the installed package version. `PROCWATCH_RELEASE_VERSION` / `PROMON_RELEASE_VERSION` can override the exact release tag for release smoke testing.
+
 The published npm package must also include the Node-side runtime assets Procwatch needs at execution time:
 
 - `vendor/node-support/config-loader.js`

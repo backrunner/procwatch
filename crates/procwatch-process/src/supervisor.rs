@@ -141,8 +141,8 @@ async fn start_app_with_log_mode_and_restart_count(
         .args(&command.args)
         .current_dir(&command.cwd)
         .stdin(Stdio::null());
-    child.envs(&command.env);
     child.envs(std::env::vars_os());
+    child.envs(&command.env);
     match direct_logs {
         Some((stdout, stderr)) => {
             child.stdout(stdout).stderr(stderr);
@@ -346,8 +346,8 @@ async fn run_app_foreground_inner(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command_builder.envs(&command.env);
         command_builder.envs(std::env::vars_os());
+        command_builder.envs(&command.env);
         configure_process_group(&mut command_builder);
         let mut child = command_builder.spawn().map_err(ProcwatchError::Io)?;
         let pid = child.id().ok_or_else(|| {

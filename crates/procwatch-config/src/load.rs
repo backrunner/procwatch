@@ -65,9 +65,11 @@ fn deserialize_config(value: serde_json::Value) -> ProcwatchResult<ProcwatchConf
 fn apply_procwatch_settings(settings: &ProcwatchSettings) {
     if let Some(home) = &settings.home {
         std::env::set_var("PROCWATCH_HOME", home);
+        std::env::set_var("PROMON_HOME", home);
     }
     if let Some(node_path) = &settings.node_path {
         std::env::set_var("PROCWATCH_NODE_PATH", node_path);
+        std::env::set_var("PROMON_NODE_PATH", node_path);
     }
 }
 
@@ -166,4 +168,66 @@ fn json_object_to_string_map(
         result.insert(key.clone(), string);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn applies_named_env_overlay_and_removes_overlay_fields() {
+        let mut value = serde_json::json!({
+            "apps": [
+                {
+                    "name": "api",
+                    "script": "server.js",
+                    "env": {
+                        "NODE_ENV": "development",
+                        "PORT": 3000
+                    },
+                    "env_production": {
+                        "NODE_ENV": "production",
+                        "FEATURE": true
+                    },
+                    "env_test": {
+                        "NODE_ENV": "test"
+                    }
+                }
+            ]
+        });
+
+        apply_env_overlays(&mut value, Some("production")).unwrap();
+        let app = &value["apps"][0];
+
+        assert_eq!(app["env"]["NODE_ENV"], "production");
+        assert_eq!(app["env"]["PORT"], "3000");
+        assert_eq!(app["env"]["FEATURE"], "true");
+        assert!(app.get("env_production").is_none());
+        assert!(app.get("env_test").is_none());
+    }
+
+    #[test]
+    fn accepts_promon_settings_alias() {
+        let config = deserialize_config(serde_json::json!({
+            "promon": {
+                "home": ".runtime",
+                "node_path": "/usr/local/bin/node"
+            },
+            "apps": [
+                {
+                    "name": "api",
+                    "script": "server.js"
+                }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(config.procwatch.home, Some(PathBuf::from(".runtime")));
+        assert_eq!(
+            config.procwatch.node_path,
+            Some(PathBuf::from("/usr/local/bin/node"))
+        );
+    }
 }

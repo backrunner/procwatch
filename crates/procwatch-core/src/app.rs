@@ -200,7 +200,7 @@ pub struct AppSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProcwatchConfig {
-    #[serde(default)]
+    #[serde(default, alias = "promon")]
     pub procwatch: ProcwatchSettings,
     #[serde(default)]
     pub apps: Vec<AppSpec>,

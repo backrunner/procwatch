@@ -127,6 +127,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(env) = cli.env.as_ref().filter(|value| !value.trim().is_empty()) {
         std::env::set_var("PROCWATCH_ENV", env);
+        std::env::set_var("PROMON_ENV", env);
     }
     match cli.command {
         Commands::Init { output } => init(output, cli.json).await,
@@ -175,6 +176,10 @@ enum DaemonCommand {
     List,
     #[command(hide = true)]
     Run {
+        config: PathBuf,
+    },
+    #[command(hide = true)]
+    ServiceRun {
         config: PathBuf,
     },
 }
@@ -400,6 +405,7 @@ fn doctor_programs() -> Vec<DoctorProgramReport> {
         .map(|name| {
             let path = if name == "node" {
                 std::env::var_os("PROCWATCH_NODE_PATH")
+                    .or_else(|| std::env::var_os("PROMON_NODE_PATH"))
                     .map(PathBuf::from)
                     .or_else(|| find_program(name, None))
             } else {
@@ -748,6 +754,7 @@ async fn supervise_foreground_apps(apps: Vec<ResolvedAppSpec>) -> Result<()> {
 }
 
 async fn stop(name: String, json: bool) -> Result<()> {
+    let name = resolve_process_selector_name(&name).await;
     if let Some(response) = try_daemon_request(IpcRequest::Stop { name: name.clone() }).await? {
         return print_ipc_response(response, json);
     }
@@ -779,7 +786,7 @@ async fn stop(name: String, json: bool) -> Result<()> {
 }
 
 async fn restart(target: Option<PathBuf>, json: bool) -> Result<()> {
-    let apps = resolve_apps(target).await?;
+    let apps = resolve_apps_or_desired(target).await?;
     if let Some(response) =
         try_daemon_request(IpcRequest::RestartApps { apps: apps.clone() }).await?
     {
@@ -803,7 +810,7 @@ async fn restart(target: Option<PathBuf>, json: bool) -> Result<()> {
 }
 
 async fn reload(target: Option<PathBuf>, json: bool) -> Result<()> {
-    let apps = resolve_apps(target).await?;
+    let apps = resolve_apps_or_desired(target).await?;
     if let Some(response) =
         try_daemon_request(IpcRequest::ReloadApps { apps: apps.clone() }).await?
     {
@@ -827,7 +834,7 @@ async fn reload(target: Option<PathBuf>, json: bool) -> Result<()> {
 }
 
 async fn scale(target: PathBuf, instances: u16, json: bool) -> Result<()> {
-    let mut apps = resolve_apps(Some(target)).await?;
+    let mut apps = resolve_apps_or_desired(Some(target)).await?;
     for app in &mut apps {
         app.instances = Instances::Count(instances.max(1));
     }
@@ -864,7 +871,7 @@ async fn status(name: Option<String>, json: bool) -> Result<()> {
         .into_iter()
         .filter(|process| {
             name.as_ref()
-                .map(|name| name == &process.name)
+                .map(|name| process_matches_selector(process, name))
                 .unwrap_or(true)
         })
         .collect();
@@ -912,7 +919,7 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
         .into_iter()
         .filter(|process| {
             name.as_ref()
-                .map(|name| name == &process.name)
+                .map(|name| process_matches_selector(process, name))
                 .unwrap_or(true)
         })
         .collect();
@@ -970,7 +977,7 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
             let processes = list_apps().await?;
             for process in processes.into_iter().filter(|process| {
                 name.as_ref()
-                    .map(|name| name == &process.name)
+                    .map(|name| process_matches_selector(process, name))
                     .unwrap_or(true)
             }) {
                 print_new_log_bytes(&process, "stdout", &process.out_log, &mut offsets).await?;
@@ -1020,6 +1027,40 @@ async fn current_processes() -> Result<Vec<ManagedProcess>> {
         return processes_from_payload(response.payload);
     }
     list_apps().await.map_err(Into::into)
+}
+
+async fn resolve_process_selector_name(selector: &str) -> String {
+    if selector == "all" || selector.parse::<u32>().is_err() {
+        return selector.to_string();
+    }
+
+    let Ok(processes) = current_processes().await else {
+        return selector.to_string();
+    };
+
+    if processes.iter().any(|process| process.name == selector) {
+        return selector.to_string();
+    }
+
+    let Ok(pid) = selector.parse::<u32>() else {
+        return selector.to_string();
+    };
+    processes
+        .into_iter()
+        .find(|process| process.pid == pid)
+        .map(|process| process.name)
+        .unwrap_or_else(|| selector.to_string())
+}
+
+fn process_matches_selector(process: &ManagedProcess, selector: &str) -> bool {
+    if process.name == selector {
+        return true;
+    }
+
+    selector
+        .parse::<u32>()
+        .map(|pid| process.pid == pid)
+        .unwrap_or(false)
 }
 
 fn processes_from_payload(payload: serde_json::Value) -> Result<Vec<ManagedProcess>> {
@@ -1081,6 +1122,7 @@ async fn daemon(command: DaemonCommand, json: bool) -> Result<()> {
         DaemonCommand::Ping => daemon_ipc(IpcRequest::Ping, json).await,
         DaemonCommand::List => daemon_ipc(IpcRequest::List, json).await,
         DaemonCommand::Run { config } => daemon_run(config).await,
+        DaemonCommand::ServiceRun { config } => daemon_service_run(config).await,
     }
 }
 
@@ -1211,6 +1253,7 @@ async fn wait_for_process_exit(pid: u32, attempts: usize, interval: std::time::D
 }
 
 async fn cleanup_ipc_file() {
+    #[cfg(unix)]
     let _ = tokio::fs::remove_file(ipc_path()).await;
 }
 
@@ -1301,6 +1344,145 @@ async fn daemon_run(config: PathBuf) -> Result<()> {
     Ok(())
 }
 
+async fn daemon_service_run(config: PathBuf) -> Result<()> {
+    #[cfg(windows)]
+    {
+        WINDOWS_SERVICE_CONFIG
+            .set(config)
+            .map_err(|_| anyhow::anyhow!("Windows service config was already initialized"))?;
+        windows_service::service_dispatcher::start(
+            WINDOWS_SERVICE_NAME,
+            ffi_procwatch_service_main,
+        )
+        .map_err(|error| anyhow::anyhow!("Windows service dispatcher failed: {error}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = config;
+        anyhow::bail!("daemon service-run is only supported on Windows")
+    }
+}
+
+#[cfg(windows)]
+const WINDOWS_SERVICE_NAME: &str = "Procwatch";
+
+#[cfg(windows)]
+static WINDOWS_SERVICE_CONFIG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+windows_service::define_windows_service!(ffi_procwatch_service_main, procwatch_service_main);
+
+#[cfg(windows)]
+fn procwatch_service_main(_arguments: Vec<std::ffi::OsString>) {
+    if let Err(error) = procwatch_service_main_inner() {
+        eprintln!("procwatch Windows service failed: {error}");
+    }
+}
+
+#[cfg(windows)]
+fn procwatch_service_main_inner() -> Result<()> {
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceState};
+    use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+
+    let config = WINDOWS_SERVICE_CONFIG
+        .get()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Windows service config is missing"))?;
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let status_handle =
+        service_control_handler::register(WINDOWS_SERVICE_NAME, move |event| match event {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = stop_tx.send(());
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })
+        .map_err(|error| anyhow::anyhow!("failed to register service control handler: {error}"))?;
+
+    status_handle
+        .set_service_status(windows_service_status(
+            ServiceState::StartPending,
+            ServiceControlAccept::empty(),
+        ))
+        .map_err(|error| anyhow::anyhow!("failed to set service start status: {error}"))?;
+
+    std::fs::create_dir_all(service_runtime_dir())?;
+    let log_path = service_runtime_dir().join("windows-service.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    let err = log.try_clone()?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .arg("daemon")
+        .arg("run")
+        .arg(&config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err))
+        .spawn()?;
+
+    status_handle
+        .set_service_status(windows_service_status(
+            ServiceState::Running,
+            ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+        ))
+        .map_err(|error| anyhow::anyhow!("failed to set service running status: {error}"))?;
+
+    loop {
+        if stop_rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_ok()
+        {
+            terminate_windows_child(child.id());
+            let _ = child.wait();
+            break;
+        }
+
+        if child.try_wait()?.is_some() {
+            break;
+        }
+    }
+
+    status_handle
+        .set_service_status(windows_service_status(
+            ServiceState::Stopped,
+            ServiceControlAccept::empty(),
+        ))
+        .map_err(|error| anyhow::anyhow!("failed to set service stopped status: {error}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_service_status(
+    current_state: windows_service::service::ServiceState,
+    controls_accepted: windows_service::service::ServiceControlAccept,
+) -> windows_service::service::ServiceStatus {
+    windows_service::service::ServiceStatus {
+        service_type: windows_service::service::ServiceType::OWN_PROCESS,
+        current_state,
+        controls_accepted,
+        exit_code: windows_service::service::ServiceExitCode::Win32(0),
+        checkpoint: 0,
+        wait_hint: std::time::Duration::from_secs(10),
+        process_id: None,
+    }
+}
+
+#[cfg(windows)]
+fn terminate_windows_child(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 async fn tui(config: Option<PathBuf>) -> Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -1326,6 +1508,8 @@ struct TuiModel {
     focus: TuiFocus,
     selected_process: usize,
     selected_config_app: usize,
+    filter: String,
+    filter_editing: bool,
     logs: Vec<String>,
     message: String,
 }
@@ -1341,6 +1525,8 @@ async fn run_tui(
         focus: TuiFocus::Processes,
         selected_process: 0,
         selected_config_app: 0,
+        filter: String::new(),
+        filter_editing: false,
         logs: Vec::new(),
         message,
     };
@@ -1354,8 +1540,33 @@ async fn run_tui(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                if model.filter_editing {
+                    match key.code {
+                        KeyCode::Enter => model.filter_editing = false,
+                        KeyCode::Esc => model.filter_editing = false,
+                        KeyCode::Backspace => {
+                            model.filter.pop();
+                            clamp_tui_selection(&mut model);
+                            refresh_tui_model(&mut model).await?;
+                        }
+                        KeyCode::Char(value) => {
+                            model.filter.push(value);
+                            clamp_tui_selection(&mut model);
+                            refresh_tui_model(&mut model).await?;
+                        }
+                        _ => {}
+                    }
+                    last_refresh = std::time::Instant::now();
+                    continue;
+                }
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('/') => {
+                        model.filter.clear();
+                        model.filter_editing = true;
+                        clamp_tui_selection(&mut model);
+                        refresh_tui_model(&mut model).await?;
+                    }
                     KeyCode::Tab if !model.config_apps.is_empty() => {
                         model.focus = match model.focus {
                             TuiFocus::Processes => TuiFocus::ConfigApps,
@@ -1433,22 +1644,28 @@ async fn load_tui_config_apps(config: Option<PathBuf>) -> Result<(Vec<ResolvedAp
 
 async fn refresh_tui_model(model: &mut TuiModel) -> Result<()> {
     model.processes = current_processes().await.unwrap_or_default();
-    if model.selected_process >= model.processes.len() {
-        model.selected_process = model.processes.len().saturating_sub(1);
-    }
-    if model.selected_config_app >= model.config_apps.len() {
-        model.selected_config_app = model.config_apps.len().saturating_sub(1);
-    }
+    clamp_tui_selection(model);
     model.logs = selected_tui_logs(model)
         .await
         .unwrap_or_else(|error| vec![format!("failed to read logs: {error}")]);
     Ok(())
 }
 
+fn clamp_tui_selection(model: &mut TuiModel) {
+    let process_len = filtered_process_indices(model).len();
+    if model.selected_process >= process_len {
+        model.selected_process = process_len.saturating_sub(1);
+    }
+    let config_len = filtered_config_app_indices(model).len();
+    if model.selected_config_app >= config_len {
+        model.selected_config_app = config_len.saturating_sub(1);
+    }
+}
+
 fn move_tui_selection(model: &mut TuiModel, delta: isize) {
     let len = match model.focus {
-        TuiFocus::Processes => model.processes.len(),
-        TuiFocus::ConfigApps => model.config_apps.len(),
+        TuiFocus::Processes => filtered_process_indices(model).len(),
+        TuiFocus::ConfigApps => filtered_config_app_indices(model).len(),
     };
     if len == 0 {
         return;
@@ -1465,7 +1682,7 @@ fn move_tui_selection(model: &mut TuiModel, delta: isize) {
 }
 
 async fn selected_tui_logs(model: &TuiModel) -> Result<Vec<String>> {
-    let Some(process) = model.processes.get(model.selected_process) else {
+    let Some(process) = selected_tui_process(model) else {
         return Ok(vec!["no selected process".to_string()]);
     };
     let mut lines = Vec::new();
@@ -1509,9 +1726,15 @@ fn render_tui(frame: &mut Frame<'_>, model: &TuiModel) {
 
     frame.render_widget(
         Paragraph::new(format!(
-            "Procwatch TUI  |  {} process(es)  |  {} config app(s)",
+            "Procwatch TUI  |  {} process(es)  |  {} config app(s)  |  filter: {}{}",
             model.processes.len(),
-            model.config_apps.len()
+            model.config_apps.len(),
+            if model.filter.is_empty() {
+                "-"
+            } else {
+                &model.filter
+            },
+            if model.filter_editing { " <" } else { "" }
         ))
         .block(Block::default().borders(Borders::ALL)),
         vertical[0],
@@ -1521,7 +1744,7 @@ fn render_tui(frame: &mut Frame<'_>, model: &TuiModel) {
     render_detail_panel(frame, body[1], model);
     frame.render_widget(
         Paragraph::new(format!(
-            "Tab switch  Up/Down select  a start all  s start  x stop  r restart  l reload  +/- scale  R refresh  q quit  |  {}",
+            "Tab switch  Up/Down select  / filter  a start all  s start  x stop  r restart  l reload  +/- scale  R refresh  q quit  |  {}",
             model.message
         ))
         .wrap(Wrap { trim: true })
@@ -1531,15 +1754,19 @@ fn render_tui(frame: &mut Frame<'_>, model: &TuiModel) {
 }
 
 fn render_process_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
-    let rows = model.processes.iter().map(|process| {
-        Row::new([
-            Cell::from(process.name.clone()),
-            Cell::from(process.pid.to_string()),
-            Cell::from(process_status_label(&process.status)),
-            Cell::from(process.restart_count.to_string()),
-            Cell::from(process.command.display_command()),
-        ])
-    });
+    let filtered = filtered_process_indices(model);
+    let rows = filtered
+        .iter()
+        .filter_map(|index| model.processes.get(*index))
+        .map(|process| {
+            Row::new([
+                Cell::from(process.name.clone()),
+                Cell::from(process.pid.to_string()),
+                Cell::from(process_status_label(&process.status)),
+                Cell::from(process.restart_count.to_string()),
+                Cell::from(process.command.display_command()),
+            ])
+        });
     let title = if model.focus == TuiFocus::Processes {
         "Processes *"
     } else {
@@ -1565,21 +1792,25 @@ fn render_process_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
     .block(Block::default().title(title).borders(Borders::ALL))
     .row_highlight_style(Style::default().bg(Color::DarkGray));
     let mut state = TableState::default();
-    if !model.processes.is_empty() {
+    if !filtered.is_empty() {
         state.select(Some(model.selected_process));
     }
     frame.render_stateful_widget(table, area, &mut state);
 }
 
 fn render_config_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
-    let rows = model.config_apps.iter().map(|app| {
-        Row::new([
-            Cell::from(app.name.clone()),
-            Cell::from(exec_mode_label(app.exec_mode)),
-            Cell::from(instances_label(&app.instances)),
-            Cell::from(app.cwd.display().to_string()),
-        ])
-    });
+    let filtered = filtered_config_app_indices(model);
+    let rows = filtered
+        .iter()
+        .filter_map(|index| model.config_apps.get(*index))
+        .map(|app| {
+            Row::new([
+                Cell::from(app.name.clone()),
+                Cell::from(exec_mode_label(app.exec_mode)),
+                Cell::from(instances_label(&app.instances)),
+                Cell::from(app.cwd.display().to_string()),
+            ])
+        });
     let title = if model.focus == TuiFocus::ConfigApps {
         "Config Apps *"
     } else {
@@ -1604,7 +1835,7 @@ fn render_config_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
     .block(Block::default().title(title).borders(Borders::ALL))
     .row_highlight_style(Style::default().bg(Color::DarkGray));
     let mut state = TableState::default();
-    if !model.config_apps.is_empty() {
+    if !filtered.is_empty() {
         state.select(Some(model.selected_config_app));
     }
     frame.render_stateful_widget(table, area, &mut state);
@@ -1612,7 +1843,7 @@ fn render_config_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
 
 fn render_detail_panel(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
     let mut text = Vec::new();
-    if let Some(process) = model.processes.get(model.selected_process) {
+    if let Some(process) = selected_tui_process(model) {
         text.push(format!("Name: {}", process.name));
         text.push(format!("PID: {}", process.pid));
         text.push(format!("Status: {}", process_status_label(&process.status)));
@@ -1694,7 +1925,7 @@ async fn tui_start_selected(model: &TuiModel) -> String {
 }
 
 async fn tui_stop_selected(model: &TuiModel) -> String {
-    let Some(process) = model.processes.get(model.selected_process) else {
+    let Some(process) = selected_tui_process(model) else {
         return "no process selected".to_string();
     };
     match manage_stop_process(&process.name).await {
@@ -1755,16 +1986,49 @@ fn selected_tui_app(model: &TuiModel) -> Option<&ResolvedAppSpec> {
 
 fn selected_tui_app_index(model: &TuiModel) -> Option<usize> {
     match model.focus {
-        TuiFocus::ConfigApps => (model.selected_config_app < model.config_apps.len())
-            .then_some(model.selected_config_app),
+        TuiFocus::ConfigApps => filtered_config_app_indices(model)
+            .get(model.selected_config_app)
+            .copied(),
         TuiFocus::Processes => {
-            let process = model.processes.get(model.selected_process)?;
+            let process = selected_tui_process(model)?;
             model
                 .config_apps
                 .iter()
                 .position(|app| app.name == process.name)
         }
     }
+}
+
+fn selected_tui_process(model: &TuiModel) -> Option<&ManagedProcess> {
+    filtered_process_indices(model)
+        .get(model.selected_process)
+        .and_then(|index| model.processes.get(*index))
+}
+
+fn filtered_process_indices(model: &TuiModel) -> Vec<usize> {
+    model
+        .processes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, process)| {
+            tui_name_matches_filter(&process.name, &model.filter).then_some(index)
+        })
+        .collect()
+}
+
+fn filtered_config_app_indices(model: &TuiModel) -> Vec<usize> {
+    model
+        .config_apps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, app)| {
+            tui_name_matches_filter(&app.name, &model.filter).then_some(index)
+        })
+        .collect()
+}
+
+fn tui_name_matches_filter(name: &str, filter: &str) -> bool {
+    filter.trim().is_empty() || name.to_lowercase().contains(&filter.to_lowercase())
 }
 
 async fn manage_start_apps(apps: Vec<ResolvedAppSpec>) -> Result<usize> {
@@ -1873,9 +2137,79 @@ type IpcListener = tokio::net::UnixListener;
 type IpcStream = tokio::net::UnixStream;
 
 #[cfg(windows)]
-type IpcListener = tokio::net::TcpListener;
+struct IpcListener {
+    pipe_name: String,
+}
+
 #[cfg(windows)]
-type IpcStream = tokio::net::TcpStream;
+enum IpcStream {
+    Server(tokio::net::windows::named_pipe::NamedPipeServer),
+    Client(tokio::net::windows::named_pipe::NamedPipeClient),
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncRead for IpcStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Server(stream) => {
+                tokio::io::AsyncRead::poll_read(std::pin::Pin::new(stream), cx, buf)
+            }
+            Self::Client(stream) => {
+                tokio::io::AsyncRead::poll_read(std::pin::Pin::new(stream), cx, buf)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl tokio::io::AsyncWrite for IpcStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Server(stream) => {
+                tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(stream), cx, data)
+            }
+            Self::Client(stream) => {
+                tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(stream), cx, data)
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Server(stream) => {
+                tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(stream), cx)
+            }
+            Self::Client(stream) => {
+                tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(stream), cx)
+            }
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Server(stream) => {
+                tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(stream), cx)
+            }
+            Self::Client(stream) => {
+                tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(stream), cx)
+            }
+        }
+    }
+}
 
 #[cfg(unix)]
 async fn bind_ipc() -> Result<IpcListener> {
@@ -1891,13 +2225,9 @@ async fn bind_ipc() -> Result<IpcListener> {
 
 #[cfg(windows)]
 async fn bind_ipc() -> Result<IpcListener> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    if let Some(parent) = ipc_path().parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(ipc_path(), addr.to_string()).await?;
-    Ok(listener)
+    Ok(IpcListener {
+        pipe_name: ipc_pipe_name(),
+    })
 }
 
 async fn accept_ipc(listener: &IpcListener) -> Result<IpcStream> {
@@ -1908,8 +2238,10 @@ async fn accept_ipc(listener: &IpcListener) -> Result<IpcStream> {
     }
     #[cfg(windows)]
     {
-        let (stream, _) = listener.accept().await?;
-        Ok(stream)
+        let server =
+            tokio::net::windows::named_pipe::ServerOptions::new().create(&listener.pipe_name)?;
+        server.connect().await?;
+        Ok(IpcStream::Server(server))
     }
 }
 
@@ -1920,8 +2252,8 @@ async fn connect_ipc() -> Result<IpcStream> {
     }
     #[cfg(windows)]
     {
-        let addr = tokio::fs::read_to_string(ipc_path()).await?;
-        Ok(tokio::net::TcpStream::connect(addr.trim()).await?)
+        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(ipc_pipe_name())?;
+        Ok(IpcStream::Client(client))
     }
 }
 
@@ -2211,8 +2543,24 @@ fn ipc_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        procwatch_home().join("daemon").join("procwatch.addr")
+        procwatch_home().join("daemon")
     }
+}
+
+#[cfg(windows)]
+fn ipc_pipe_name() -> String {
+    let raw = procwatch_home().display().to_string();
+    let suffix: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(r"\\.\pipe\procwatch-{suffix}")
 }
 
 async fn shutdown_signal() {
@@ -2244,12 +2592,36 @@ async fn service_install(config: Option<PathBuf>, json: bool) -> Result<()> {
     tokio::fs::create_dir_all(service_runtime_dir()).await?;
     let content = service_file_content(&exe, &config)?;
     tokio::fs::write(&path, content).await?;
+    if let Err(error) = service_post_install(&exe, &config).await {
+        let _ = tokio::fs::remove_file(&path).await;
+        anyhow::bail!("service install failed and was rolled back: {error}");
+    }
+    if let Err(error) = write_service_metadata(&path, &exe, &config).await {
+        let _ = service_stop_command(&path).await;
+        let _ = tokio::fs::remove_file(&path).await;
+        let _ = service_post_uninstall().await;
+        anyhow::bail!("service metadata write failed and install was rolled back: {error}");
+    }
     if json {
         print_json(serde_json::json!({ "installed": path, "config": config, "apps": apps }))?;
     } else {
         println!("Installed service definition at {}", path.display());
         println!("It runs: {} daemon run {}", exe.display(), config.display());
     }
+    Ok(())
+}
+
+async fn service_post_install(exe: &std::path::Path, config: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        windows_create_or_update_service(exe, config).await?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, config);
+    }
+
     Ok(())
 }
 
@@ -2285,6 +2657,7 @@ async fn service_uninstall(json: bool) -> Result<()> {
         tokio::fs::remove_file(&path).await?;
         service_post_uninstall().await?;
     }
+    let _ = tokio::fs::remove_file(service_metadata_path()).await;
     if json {
         print_json(serde_json::json!({ "removed": path }))?;
     } else {
@@ -2334,6 +2707,33 @@ fn service_runtime_dir() -> PathBuf {
     procwatch_home().join("daemon")
 }
 
+fn service_metadata_path() -> PathBuf {
+    procwatch_home().join("service").join("metadata.json")
+}
+
+async fn write_service_metadata(
+    path: &std::path::Path,
+    exe: &std::path::Path,
+    config: &std::path::Path,
+) -> Result<()> {
+    let metadata_path = service_metadata_path();
+    if let Some(parent) = metadata_path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let content = serde_json::to_string_pretty(&serde_json::json!({
+        "backend": service_backend_name(),
+        "service_file": path,
+        "exe": exe,
+        "config": config,
+        "installed_at_unix_ms": std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    }))?;
+    tokio::fs::write(metadata_path, content).await?;
+    Ok(())
+}
+
 fn service_file_path() -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -2356,9 +2756,9 @@ fn service_file_path() -> Result<PathBuf> {
 
     #[cfg(windows)]
     {
-        return Ok(procwatch_home()
+        Ok(procwatch_home()
             .join("service")
-            .join("procwatch-service.txt"));
+            .join("procwatch-service.json"))
     }
 }
 
@@ -2473,17 +2873,28 @@ async fn service_status_snapshot() -> Result<ServiceStatusSnapshot> {
 
     #[cfg(windows)]
     {
+        let query = command_capture("sc.exe", &["query", WINDOWS_SERVICE_NAME]).await?;
+        let service_exists = query.success;
+        let active = service_exists && query.stdout.contains("RUNNING");
+        let qc = command_capture("sc.exe", &["qc", WINDOWS_SERVICE_NAME]).await?;
+        let enabled = if qc.success {
+            Some(!qc.stdout.contains("DISABLED"))
+        } else {
+            None
+        };
+        let detail = first_nonempty(query.stdout.trim(), query.stderr.trim())
+            .map(ToString::to_string)
+            .or_else(|| {
+                first_nonempty(qc.stdout.trim(), qc.stderr.trim()).map(ToString::to_string)
+            });
         return Ok(ServiceStatusSnapshot {
             backend: service_backend_name(),
             path: Some(path),
-            installed,
-            loaded: None,
-            active: None,
-            enabled: None,
-            detail: Some(
-                "Windows native service registration is not yet implemented in this MVP"
-                    .to_string(),
-            ),
+            installed: installed || service_exists,
+            loaded: Some(service_exists),
+            active: Some(active),
+            enabled,
+            detail,
         });
     }
 
@@ -2548,11 +2959,18 @@ fn service_file_content(exe: &std::path::Path, config: &std::path::Path) -> Resu
 
     #[cfg(windows)]
     {
-        return Ok(format!(
-            "Procwatch service command:\n{} daemon run {}\nUse a Windows service wrapper to register this command for now.\n",
-            exe.display(),
-            config.display()
-        ));
+        Ok(serde_json::to_string_pretty(&serde_json::json!({
+            "backend": "windows-service",
+            "service_name": WINDOWS_SERVICE_NAME,
+            "exe": exe,
+            "config": config,
+            "command": [
+                exe.display().to_string(),
+                "daemon",
+                "service-run",
+                config.display().to_string()
+            ]
+        }))?)
     }
 }
 
@@ -2631,9 +3049,15 @@ async fn service_start_command(path: &std::path::Path) -> Result<String> {
     #[cfg(windows)]
     {
         let _ = path;
-        return Ok(
-            "Windows native service registration is not yet implemented in this MVP".to_string(),
-        );
+        let output = command_capture("sc.exe", &["start", WINDOWS_SERVICE_NAME]).await?;
+        if !output.success && !windows_sc_already_running(&output) {
+            anyhow::bail!(
+                "sc.exe start failed: {}",
+                first_nonempty(output.stderr.trim(), output.stdout.trim())
+                    .unwrap_or("unknown sc.exe error")
+            );
+        }
+        Ok("Windows service started".to_string())
     }
 }
 
@@ -2641,6 +3065,17 @@ async fn service_post_uninstall() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         let _ = command_capture("systemctl", &["--user", "daemon-reload"]).await?;
+    }
+    #[cfg(windows)]
+    {
+        let output = command_capture("sc.exe", &["delete", WINDOWS_SERVICE_NAME]).await?;
+        if !output.success && !windows_sc_missing_service(&output) {
+            anyhow::bail!(
+                "sc.exe delete failed: {}",
+                first_nonempty(output.stderr.trim(), output.stdout.trim())
+                    .unwrap_or("unknown sc.exe error")
+            );
+        }
     }
 
     Ok(())
@@ -2681,10 +3116,95 @@ async fn service_stop_command(path: &std::path::Path) -> Result<String> {
     #[cfg(windows)]
     {
         let _ = path;
-        return Ok(
-            "Windows native service registration is not yet implemented in this MVP".to_string(),
-        );
+        let output = command_capture("sc.exe", &["stop", WINDOWS_SERVICE_NAME]).await?;
+        if !output.success
+            && !windows_sc_not_running(&output)
+            && !windows_sc_missing_service(&output)
+        {
+            anyhow::bail!(
+                "sc.exe stop failed: {}",
+                first_nonempty(output.stderr.trim(), output.stdout.trim())
+                    .unwrap_or("unknown sc.exe error")
+            );
+        }
+        Ok("Windows service stopped".to_string())
     }
+}
+
+#[cfg(windows)]
+async fn windows_create_or_update_service(
+    exe: &std::path::Path,
+    config: &std::path::Path,
+) -> Result<()> {
+    let bin_path = format!(
+        "\"{}\" daemon service-run \"{}\"",
+        exe.display(),
+        config.display()
+    );
+    let create = command_capture(
+        "sc.exe",
+        &[
+            "create",
+            WINDOWS_SERVICE_NAME,
+            "binPath=",
+            &bin_path,
+            "start=",
+            "auto",
+            "DisplayName=",
+            "Procwatch",
+        ],
+    )
+    .await?;
+    if !create.success {
+        let update = command_capture(
+            "sc.exe",
+            &[
+                "config",
+                WINDOWS_SERVICE_NAME,
+                "binPath=",
+                &bin_path,
+                "start=",
+                "auto",
+                "DisplayName=",
+                "Procwatch",
+            ],
+        )
+        .await?;
+        if !update.success {
+            anyhow::bail!(
+                "sc.exe create/config failed: {}",
+                first_nonempty(update.stderr.trim(), update.stdout.trim())
+                    .or_else(|| first_nonempty(create.stderr.trim(), create.stdout.trim()))
+                    .unwrap_or("unknown sc.exe error")
+            );
+        }
+    }
+
+    let _ = command_capture(
+        "sc.exe",
+        &[
+            "description",
+            WINDOWS_SERVICE_NAME,
+            "Rust-first Node.js process supervisor",
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_sc_missing_service(output: &CommandCapture) -> bool {
+    output.stdout.contains("1060") || output.stderr.contains("1060")
+}
+
+#[cfg(windows)]
+fn windows_sc_not_running(output: &CommandCapture) -> bool {
+    output.stdout.contains("1062") || output.stderr.contains("1062")
+}
+
+#[cfg(windows)]
+fn windows_sc_already_running(output: &CommandCapture) -> bool {
+    output.stdout.contains("1056") || output.stderr.contains("1056")
 }
 
 #[cfg(target_os = "macos")]
@@ -2707,7 +3227,7 @@ struct CommandCapture {
     stderr: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn first_nonempty<'a>(primary: &'a str, fallback: &'a str) -> Option<&'a str> {
     if !primary.is_empty() {
         Some(primary)
@@ -2895,6 +3415,38 @@ async fn resolve_apps(target: Option<PathBuf>) -> Result<Vec<procwatch_core::Res
     load_config_apps(&config).await
 }
 
+async fn resolve_apps_or_desired(
+    target: Option<PathBuf>,
+) -> Result<Vec<procwatch_core::ResolvedAppSpec>> {
+    if let Some(target) = target.as_ref().filter(|target| !target.exists()) {
+        return resolve_desired_apps(target).await;
+    }
+
+    resolve_apps(target).await
+}
+
+async fn resolve_desired_apps(selector: &std::path::Path) -> Result<Vec<ResolvedAppSpec>> {
+    let name = selector.to_string_lossy();
+    let desired = load_desired_apps().await?;
+    let selected = if name == "all" {
+        desired
+    } else {
+        let process_name = resolve_process_selector_name(&name).await;
+        desired
+            .into_iter()
+            .filter(|app| app.name == name || app.name == process_name)
+            .collect::<Vec<_>>()
+    };
+
+    if selected.is_empty() {
+        anyhow::bail!(
+            "no desired app named {name}; pass an ecosystem config path or start the app through the daemon first"
+        );
+    }
+
+    Ok(selected)
+}
+
 fn looks_like_config(path: &std::path::Path) -> bool {
     path.file_name()
         .and_then(|value| value.to_str())
@@ -2908,7 +3460,7 @@ fn print_json(value: serde_json::Value) -> Result<()> {
 }
 
 async fn try_daemon_request(request: IpcRequest) -> Result<Option<IpcResponse>> {
-    if !ipc_path().exists() {
+    if !ipc_hint_exists().await {
         return Ok(None);
     }
 
@@ -2925,6 +3477,20 @@ async fn try_daemon_request(request: IpcRequest) -> Result<Option<IpcResponse>> 
                 Ok(None)
             }
         }
+    }
+}
+
+async fn ipc_hint_exists() -> bool {
+    #[cfg(unix)]
+    {
+        ipc_path().exists()
+    }
+    #[cfg(windows)]
+    {
+        daemon_pid()
+            .await
+            .map(procwatch_platform::is_process_alive)
+            .unwrap_or(false)
     }
 }
 
@@ -3227,6 +3793,27 @@ mod tests {
             follow_start_offset(Some(&previous), b"new-prefix\nwith enough bytes\n"),
             0
         );
+    }
+
+    #[test]
+    fn process_selector_matches_name_or_pid() {
+        let process = ManagedProcess {
+            name: "api".to_string(),
+            pid: 4242,
+            ..ManagedProcess::default()
+        };
+
+        assert!(process_matches_selector(&process, "api"));
+        assert!(process_matches_selector(&process, "4242"));
+        assert!(!process_matches_selector(&process, "worker"));
+    }
+
+    #[test]
+    fn tui_filter_matches_case_insensitive_substrings() {
+        assert!(tui_name_matches_filter("PaymentsApi", "payments"));
+        assert!(tui_name_matches_filter("PaymentsApi", "API"));
+        assert!(tui_name_matches_filter("PaymentsApi", ""));
+        assert!(!tui_name_matches_filter("PaymentsApi", "worker"));
     }
 
     fn temp_dir(name: &str) -> PathBuf {

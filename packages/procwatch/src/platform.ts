@@ -22,6 +22,7 @@ export function targetTriple(
 
 export function cacheRoot(env = process.env): string {
   if (env.PROCWATCH_CACHE_DIR) return env.PROCWATCH_CACHE_DIR;
+  if (env.PROMON_CACHE_DIR) return env.PROMON_CACHE_DIR;
   if (process.platform === "darwin") {
     return path.join(env.HOME || tmpdir(), "Library", "Caches", "procwatch", "bin");
   }

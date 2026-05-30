@@ -12,6 +12,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(here, "..");
 const repoRoot = path.resolve(packageRoot, "../..");
 const packageJson = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+const releaseVersion = process.env.PROCWATCH_RELEASE_VERSION || process.env.PROMON_RELEASE_VERSION || packageJson.version;
+requestedChannel(releaseVersion);
 const localBinary = path.join(repoRoot, "target", "debug", process.platform === "win32" ? "procwatch.exe" : "procwatch");
 const loader = resolveAsset(
   path.join(packageRoot, "vendor", "node-support", "config-loader.js"),
@@ -22,7 +24,7 @@ const clusterShim = resolveAsset(
   path.join(repoRoot, "packages", "cluster-shim", "dist", "index.js")
 );
 
-const binary = existsSync(localBinary) ? localBinary : await ensureReleaseBinary();
+const binary = existsSync(localBinary) ? localBinary : await ensureReleaseBinary(releaseVersion);
 const result = spawnSync(binary, process.argv.slice(2), {
   stdio: "inherit",
   env: {
@@ -39,20 +41,20 @@ if (result.error) {
 
 process.exit(result.status ?? 1);
 
-async function ensureReleaseBinary() {
+async function ensureReleaseBinary(version) {
   const target = targetTriple();
-  const cacheDir = path.join(cacheRoot(), packageJson.version, target);
+  const cacheDir = path.join(cacheRoot(), version, target);
   const binary = path.join(cacheDir, process.platform === "win32" ? "procwatch.exe" : "procwatch");
   if (existsSync(binary)) return binary;
 
   mkdirSync(cacheDir, { recursive: true });
-  const archiveName = `procwatch-v${packageJson.version}-${target}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
-  const repo = process.env.PROCWATCH_GITHUB_REPOSITORY || "backrunner/pumon";
-  const base = `https://github.com/${repo}/releases/download/v${packageJson.version}`;
+  const archiveName = `procwatch-v${version}-${target}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
+  const repo = process.env.PROCWATCH_GITHUB_REPOSITORY || process.env.PROMON_GITHUB_REPOSITORY || "backrunner/pumon";
+  const base = `https://github.com/${repo}/releases/download/v${version}`;
   const tmp = await mkdtemp(path.join(tmpdir(), "procwatch-download-"));
   const archive = path.join(tmp, archiveName);
   await download(`${base}/${archiveName}`, archive);
-  await verifyChecksum(`${base}/procwatch-v${packageJson.version}-checksums.txt`, archiveName, archive);
+  await verifyChecksum(`${base}/procwatch-v${version}-checksums.txt`, archiveName, archive);
 
   if (process.platform === "win32") {
     const unzip = spawnSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Force '${archive}' '${tmp}'`], { stdio: "inherit" });
@@ -69,6 +71,29 @@ async function ensureReleaseBinary() {
   return binary;
 }
 
+function requestedChannel(version) {
+  const explicit = process.env.PROCWATCH_CHANNEL || process.env.PROMON_CHANNEL;
+  const actual = releaseChannel(version);
+  if (!explicit) return actual;
+
+  const normalized = explicit === "latest" ? "stable" : explicit;
+  if (!["stable", "beta", "alpha"].includes(normalized)) {
+    throw new Error(`unsupported Procwatch channel: ${explicit}`);
+  }
+  if (normalized !== actual) {
+    throw new Error(
+      `PROCWATCH_CHANNEL=${explicit} does not match procwatch@${version}; use procwatch@${explicit === "stable" ? "latest" : explicit} or set PROCWATCH_RELEASE_VERSION for testing`
+    );
+  }
+  return normalized;
+}
+
+function releaseChannel(version) {
+  if (version.includes("-alpha.")) return "alpha";
+  if (version.includes("-beta.")) return "beta";
+  return "stable";
+}
+
 function targetTriple() {
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
   if (process.platform === "darwin") return `${arch}-apple-darwin`;
@@ -79,6 +104,7 @@ function targetTriple() {
 
 function cacheRoot() {
   if (process.env.PROCWATCH_CACHE_DIR) return process.env.PROCWATCH_CACHE_DIR;
+  if (process.env.PROMON_CACHE_DIR) return process.env.PROMON_CACHE_DIR;
   if (process.platform === "darwin") return path.join(process.env.HOME || tmpdir(), "Library", "Caches", "procwatch", "bin");
   if (process.platform === "win32") return path.join(process.env.LOCALAPPDATA || tmpdir(), "procwatch", "Cache", "bin");
   return path.join(process.env.XDG_CACHE_HOME || path.join(process.env.HOME || tmpdir(), ".cache"), "procwatch", "bin");

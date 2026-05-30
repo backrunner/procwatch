@@ -126,6 +126,7 @@ fn absolutize(base: &Path, value: &Path) -> PathBuf {
 pub fn selected_env() -> Option<String> {
     std::env::var("PROCWATCH_ENV")
         .ok()
+        .or_else(|| std::env::var("PROMON_ENV").ok())
         .or_else(|| std::env::var("NODE_ENV").ok())
         .filter(|value| !value.trim().is_empty())
 }

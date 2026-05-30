@@ -40,7 +40,11 @@ sleep 1
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" stop basic-js
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" start examples/basic/server.js
 sleep 1
-PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" stop server
+server_stop_json="$(PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json status server)"
+server_stop_pid="$(node -e 'const r = JSON.parse(process.argv[1]); if (r.count !== 1) process.exit(1); console.log(r.processes[0].pid);' "$server_stop_json")"
+PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json status "$server_stop_pid" >/dev/null
+PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" logs "$server_stop_pid" -n 2
+PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" stop "$server_stop_pid"
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" start examples/basic/server.js
 sleep 1
 server_json="$(PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json list)"
@@ -123,9 +127,11 @@ wait "$watch_pid" >/dev/null 2>&1 || true
 set -e
 watch_pid=""
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" stop watcher-fixture
-HOME="$tmp_home" "$PROCWATCH_BIN" service install examples/basic/ecosystem.config.json
-HOME="$tmp_home" "$PROCWATCH_BIN" service status
-HOME="$tmp_home" "$PROCWATCH_BIN" service uninstall
+HOME="$tmp_home" PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" service install examples/basic/ecosystem.config.json
+test -f "$tmp_home/service/metadata.json"
+HOME="$tmp_home" PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" service status
+HOME="$tmp_home" PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" service uninstall
+test ! -f "$tmp_home/service/metadata.json"
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" daemon start examples/basic/ecosystem.config.json
 sleep 1
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" daemon status
@@ -137,15 +143,17 @@ PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" list
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" status basic-js
 daemon_status_json="$(PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json status basic-js)"
 node -e 'const r = JSON.parse(process.argv[1]); if (r.count !== 1 || r.processes[0].name !== "basic-js") process.exit(1);' "$daemon_status_json"
+daemon_basic_pid="$(node -e 'const r = JSON.parse(process.argv[1]); console.log(r.processes[0].pid);' "$daemon_status_json")"
+PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" restart "$daemon_basic_pid"
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" reload examples/basic/ecosystem.config.json
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" start examples/cluster/ecosystem.config.json
 sleep 1
 daemon_cluster_before="$(PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json list)"
-PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" scale examples/cluster/ecosystem.config.json 1
+PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" scale cluster-js 1
 sleep 1
 daemon_cluster_after_scale="$(PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json list)"
 node -e 'const before = JSON.parse(process.argv[1]).payload.processes.find((p) => p.name === "cluster-js"); const after = JSON.parse(process.argv[2]).payload.processes.find((p) => p.name === "cluster-js"); if (!before || !after || before.pid !== after.pid) process.exit(1);' "$daemon_cluster_before" "$daemon_cluster_after_scale"
-PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" reload examples/cluster/ecosystem.config.json
+PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" reload cluster-js
 sleep 1
 daemon_cluster_after_reload="$(PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" --json list)"
 node -e 'const before = JSON.parse(process.argv[1]).payload.processes.find((p) => p.name === "cluster-js"); const after = JSON.parse(process.argv[2]).payload.processes.find((p) => p.name === "cluster-js"); if (!before || !after || before.pid !== after.pid) process.exit(1);' "$daemon_cluster_after_scale" "$daemon_cluster_after_reload"

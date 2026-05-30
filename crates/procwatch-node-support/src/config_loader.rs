@@ -9,6 +9,7 @@ pub async fn load_js_config(path: &Path) -> ProcwatchResult<serde_json::Value> {
     let node = node_executable()?;
     let selected_env = std::env::var("PROCWATCH_ENV")
         .ok()
+        .or_else(|| std::env::var("PROMON_ENV").ok())
         .or_else(|| std::env::var("NODE_ENV").ok())
         .filter(|value| !value.trim().is_empty());
 
@@ -43,12 +44,15 @@ pub async fn load_js_config(path: &Path) -> ProcwatchResult<serde_json::Value> {
 }
 
 fn node_executable() -> ProcwatchResult<PathBuf> {
-    if let Some(path) = std::env::var_os("PROCWATCH_NODE_PATH").map(PathBuf::from) {
+    if let Some(path) = std::env::var_os("PROCWATCH_NODE_PATH")
+        .or_else(|| std::env::var_os("PROMON_NODE_PATH"))
+        .map(PathBuf::from)
+    {
         if path.exists() {
             return Ok(path);
         }
         return Err(ProcwatchError::Config(format!(
-            "PROCWATCH_NODE_PATH points to missing file: {}",
+            "configured node path points to missing file: {}",
             path.display()
         )));
     }
@@ -81,12 +85,15 @@ fn config_loader_candidates(path: &Path) -> Vec<Vec<&'static str>> {
 }
 
 fn loader_path() -> ProcwatchResult<PathBuf> {
-    if let Some(path) = std::env::var_os("PROCWATCH_NODE_SUPPORT_LOADER").map(PathBuf::from) {
+    if let Some(path) = std::env::var_os("PROCWATCH_NODE_SUPPORT_LOADER")
+        .or_else(|| std::env::var_os("PROMON_NODE_SUPPORT_LOADER"))
+        .map(PathBuf::from)
+    {
         if path.exists() {
             return Ok(path);
         }
         return Err(ProcwatchError::Config(format!(
-            "PROCWATCH_NODE_SUPPORT_LOADER points to missing file: {}",
+            "configured node support loader points to missing file: {}",
             path.display()
         )));
     }

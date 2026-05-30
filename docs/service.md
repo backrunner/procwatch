@@ -10,8 +10,10 @@ Platform output:
 
 - macOS: `~/Library/LaunchAgents/top.backrunner.procwatch.plist`
 - Linux: `~/.config/systemd/user/procwatch.service`
-- Windows: a command file under `PROCWATCH_HOME/service`
+- Windows: service metadata under `PROCWATCH_HOME/service`
+
+Every install writes inspectable metadata to `PROCWATCH_HOME/service/metadata.json`. If platform registration fails after the service file is written, Procwatch removes the generated file and reports the rollback error.
 
 On macOS the generated LaunchAgent writes stdout and stderr to `PROCWATCH_HOME/daemon/service.out.log` and `PROCWATCH_HOME/daemon/service.err.log`.
 
-`procwatch service start` and `procwatch service stop` call `launchctl` on macOS and `systemctl --user` on Linux. `procwatch service status` also reports backend-specific state such as loaded, active, and enabled where the platform supports it. Windows service registration is not implemented yet.
+`procwatch service start` and `procwatch service stop` call `launchctl` on macOS, `systemctl --user` on Linux, and `sc.exe` on Windows. Windows installs an SCM service named `Procwatch` whose service entrypoint runs `procwatch daemon service-run <config>` and supervises a normal daemon child process.

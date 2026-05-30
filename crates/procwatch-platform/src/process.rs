@@ -2,25 +2,52 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 pub fn find_program(program: &str, cwd: Option<&Path>) -> Option<PathBuf> {
-    if let Some(cwd) = cwd {
-        let local = cwd.join("node_modules").join(".bin").join(program);
-        if local.exists() {
-            return Some(local);
-        }
+    let program_path = Path::new(program);
+    if program_path.is_absolute() {
+        return existing_program_candidate(program_path);
+    }
 
-        #[cfg(windows)]
-        {
-            let local_cmd = cwd
-                .join("node_modules")
-                .join(".bin")
-                .join(format!("{program}.cmd"));
-            if local_cmd.exists() {
-                return Some(local_cmd);
+    if program_path.components().count() > 1 {
+        if let Some(cwd) = cwd {
+            if let Some(path) = existing_program_candidate(&cwd.join(program_path)) {
+                return Some(path);
+            }
+        }
+        if let Some(path) = existing_program_candidate(program_path) {
+            return Some(path);
+        }
+    }
+
+    if let Some(cwd) = cwd {
+        for dir in cwd.ancestors() {
+            let local = dir.join("node_modules").join(".bin").join(program);
+            if let Some(path) = existing_program_candidate(&local) {
+                return Some(path);
             }
         }
     }
 
     which::which(program).ok()
+}
+
+fn existing_program_candidate(path: &Path) -> Option<PathBuf> {
+    if path.exists() {
+        return Some(path.to_path_buf());
+    }
+
+    #[cfg(windows)]
+    {
+        if path.extension().is_none() {
+            for extension in ["cmd", "exe", "bat", "ps1"] {
+                let candidate = path.with_extension(extension);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
@@ -173,4 +200,51 @@ pub async fn force_kill_process_tree(pid: u32) -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_program_in_ancestor_node_modules_bin() {
+        let root = temp_dir("ancestor-bin");
+        let cwd = root.join("packages").join("api");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let bin = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = bin.join("tsx");
+        std::fs::write(&program, "").unwrap();
+
+        let resolved = find_program("tsx", Some(&cwd));
+
+        assert_eq!(resolved, Some(program));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn resolves_relative_program_against_cwd() {
+        let cwd = temp_dir("relative-program");
+        let program = cwd.join("scripts").join("runner");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, "").unwrap();
+
+        let resolved = find_program("./scripts/runner", Some(&cwd));
+
+        assert_eq!(resolved, Some(program));
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "procwatch-platform-{name}-{}-{id}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 }

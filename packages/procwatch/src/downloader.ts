@@ -6,6 +6,7 @@ import { get } from "node:https";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
+import { assertChannelMatchesVersion } from "./channel.js";
 import { archiveFileName, binaryName, cacheRoot, targetTriple } from "./platform.js";
 
 export interface DownloadBinaryOptions {
@@ -16,7 +17,15 @@ export interface DownloadBinaryOptions {
 
 export async function downloadBinary(options: DownloadBinaryOptions): Promise<string> {
   const version = options.version;
-  const repository = options.repository || process.env.PROCWATCH_GITHUB_REPOSITORY || "backrunner/pumon";
+  assertChannelMatchesVersion(
+    process.env.PROCWATCH_CHANNEL || process.env.PROMON_CHANNEL,
+    version
+  );
+  const repository =
+    options.repository ||
+    process.env.PROCWATCH_GITHUB_REPOSITORY ||
+    process.env.PROMON_GITHUB_REPOSITORY ||
+    "backrunner/pumon";
   const triple = targetTriple();
   const root = options.cacheDir || cacheRoot();
   const binaryPath = path.join(root, version, triple, binaryName());

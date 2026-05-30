@@ -4,6 +4,7 @@ use directories::BaseDirs;
 
 pub fn procwatch_home() -> PathBuf {
     std::env::var_os("PROCWATCH_HOME")
+        .or_else(|| std::env::var_os("PROMON_HOME"))
         .map(PathBuf::from)
         .or_else(|| BaseDirs::new().map(|dirs| dirs.home_dir().join(".procwatch")))
         .unwrap_or_else(|| PathBuf::from(".procwatch"))
