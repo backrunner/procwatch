@@ -1,32 +1,194 @@
 # Procwatch
 
-Procwatch is a Rust-first Node.js process manager for JavaScript and TypeScript projects.
+Procwatch is a Rust-first Node.js process manager for JavaScript and TypeScript projects. It provides PM2-like local and server workflows while keeping the supervisor, daemon, service integration, state, logging, and terminal UI in Rust.
 
-This repository currently contains the current implementation surface:
+## Quick Install
 
-- `procwatch init`
-- `procwatch validate`
-- `procwatch doctor`
-- `procwatch prune`
-- `procwatch start`
-- `procwatch start --wait`
-- `procwatch stop`
-- `procwatch restart`
-- `procwatch reload`
-- `procwatch scale`
-- `procwatch status`
-- `procwatch list`
-- `procwatch logs`
-- `procwatch watch`
-- `procwatch daemon`
-- `procwatch service`
-- `procwatch tui`
+macOS:
 
-Current implemented surface:
+```sh
+curl -fsSL https://raw.githubusercontent.com/backrunner/procwatch/main/scripts/install-macos.sh | sh
+```
 
-- JavaScript/TypeScript ecosystem config loading.
+Windows PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/backrunner/procwatch/main/scripts/install-windows.ps1 | iex
+```
+
+The scripts install the latest stable GitHub Release, verify the release checksum, and place `procwatch` in a user-level executable directory. To install a specific prerelease, pass or export a version:
+
+```sh
+PROCWATCH_VERSION=0.1.0-beta.1 sh scripts/install-macos.sh
+```
+
+```powershell
+.\scripts\install-windows.ps1 -Version 0.1.0-beta.1
+```
+
+You can also run through npm:
+
+```sh
+npx procwatch --version
+npx procwatch@beta --version
+npx procwatch@alpha --version
+```
+
+## Build From Source
+
+Requirements:
+
+- Rust stable toolchain.
+- Node.js 24 or newer for bundled Node support assets.
+- npm for building `packages/node-support`.
+
+```sh
+npm --prefix packages/node-support install
+npm --prefix packages/node-support run build
+cargo build -p procwatch-cli
+target/debug/procwatch --version
+```
+
+For local development, prefer the npm wrapper because it injects the bundled config loader and cluster shim paths:
+
+```sh
+chmod +x packages/procwatch/bin/procwatch.js
+ln -sf "$(pwd)/packages/procwatch/bin/procwatch.js" "$HOME/.local/bin/procwatch"
+procwatch --version
+```
+
+When this repository has a local `target/debug/procwatch`, `packages/procwatch/bin/procwatch.js` runs that development binary before falling back to downloaded release binaries.
+
+## Configuration
+
+Create a starter ecosystem file:
+
+```sh
+procwatch init
+```
+
+Procwatch supports JavaScript, TypeScript, JSON, TOML, and YAML ecosystem files:
+
+- `ecosystem.config.js`, `.cjs`, `.mjs`
+- `ecosystem.config.ts`, `.cts`, `.mts`
+- `ecosystem.config.json`, `.toml`, `.yaml`, `.yml`
+
+Minimal example:
+
+```json
+{
+  "apps": [
+    {
+      "name": "api",
+      "script": "server.js",
+      "cwd": ".",
+      "env": {
+        "NODE_ENV": "development"
+      },
+      "env_production": {
+        "NODE_ENV": "production"
+      },
+      "restart": {
+        "autorestart": true,
+        "max_restarts": 10
+      },
+      "log": {
+        "max_size_bytes": 10485760,
+        "retain": 5
+      }
+    }
+  ]
+}
+```
+
+Validate or diagnose before starting:
+
+```sh
+procwatch validate ecosystem.config.json
+procwatch doctor ecosystem.config.json
+procwatch --env production validate ecosystem.config.json
+```
+
+See [`docs/configuration.md`](docs/configuration.md) for supported fields, TypeScript loader behavior, package-manager scripts, watch options, restart policy, and log rotation.
+
+## Common Workflows
+
+Start apps from a config or a direct script:
+
+```sh
+procwatch start ecosystem.config.json
+procwatch start examples/basic/server.js
+```
+
+Run in the foreground and stop cleanly with `Ctrl+C`:
+
+```sh
+procwatch start --wait ecosystem.config.json
+```
+
+Inspect running apps:
+
+```sh
+procwatch list
+procwatch status api
+procwatch logs api -n 100
+procwatch logs api --follow
+procwatch tui ecosystem.config.json
+```
+
+Stop, restart, reload, scale, and prune:
+
+```sh
+procwatch stop api
+procwatch stop all
+procwatch restart ecosystem.config.json
+procwatch reload api
+procwatch scale ecosystem.config.json 4
+procwatch prune
+```
+
+Watch local files and restart or reload on change:
+
+```sh
+procwatch watch ecosystem.config.json --interval-ms 500
+```
+
+## Daemon And Services
+
+Run Procwatch as a user/session daemon:
+
+```sh
+procwatch daemon start ecosystem.config.json
+procwatch daemon status
+procwatch daemon list
+procwatch daemon stop
+```
+
+When the daemon is reachable, management commands route through local IPC and update desired state. Without a daemon, commands fall back to direct local process management.
+
+Install the daemon as a startup service:
+
+```sh
+procwatch service install ecosystem.config.json
+procwatch service status
+procwatch service start
+procwatch service stop
+procwatch service uninstall
+```
+
+Service backends:
+
+- macOS: user LaunchAgent at `~/Library/LaunchAgents/top.backrunner.procwatch.plist`.
+- Linux: user systemd service at `~/.config/systemd/user/procwatch.service`.
+- Windows: Windows SCM service named `Procwatch`.
+
+See [`docs/service.md`](docs/service.md) for platform details and generated metadata paths.
+
+## Implemented Surface
+
+- JavaScript and TypeScript ecosystem config loading.
 - `env_<name>` overlays, top-level runtime settings, and Procwatch/Promon environment aliases.
-- Fork mode process start/stop/restart/list.
+- Fork mode start, stop, restart, reload, scale, list, and status.
 - Foreground and daemon supervision with restart backoff, memory threshold, interval, and cron restart.
 - Cluster mode through the bundled Node cluster shim.
 - Log capture, tailing, follow mode, and size-based rotation.
@@ -37,3 +199,16 @@ Current implemented surface:
 - SQLite-backed state persistence.
 - GitHub Release and npm wrapper channel support.
 - Stale process pruning.
+
+## Development Checks
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+npm --prefix packages/node-support run build
+npm --prefix packages/procwatch test
+scripts/smoke.sh
+```
+
+More detailed CLI, release, and service documentation lives in [`docs/cli.md`](docs/cli.md), [`docs/release-channels.md`](docs/release-channels.md), and [`docs/service.md`](docs/service.md).

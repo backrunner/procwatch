@@ -25,7 +25,7 @@ export async function downloadBinary(options: DownloadBinaryOptions): Promise<st
     options.repository ||
     process.env.PROCWATCH_GITHUB_REPOSITORY ||
     process.env.PROMON_GITHUB_REPOSITORY ||
-    "backrunner/pumon";
+    "backrunner/procwatch";
   const triple = targetTriple();
   const root = options.cacheDir || cacheRoot();
   const binaryPath = path.join(root, version, triple, binaryName());

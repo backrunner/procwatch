@@ -15,7 +15,7 @@ version = "0.1.0-beta.1"
 edition = "2021"
 license = "MIT"
 authors = ["BackRunner <dev@backrunner.top>"]
-repository = "https://github.com/backrunner/pumon"
+repository = "https://github.com/backrunner/procwatch"
 
 [workspace.dependencies]
 anyhow = "1.0"

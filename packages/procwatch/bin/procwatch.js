@@ -49,7 +49,7 @@ async function ensureReleaseBinary(version) {
 
   mkdirSync(cacheDir, { recursive: true });
   const archiveName = `procwatch-v${version}-${target}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
-  const repo = process.env.PROCWATCH_GITHUB_REPOSITORY || process.env.PROMON_GITHUB_REPOSITORY || "backrunner/pumon";
+  const repo = process.env.PROCWATCH_GITHUB_REPOSITORY || process.env.PROMON_GITHUB_REPOSITORY || "backrunner/procwatch";
   const base = `https://github.com/${repo}/releases/download/v${version}`;
   const tmp = await mkdtemp(path.join(tmpdir(), "procwatch-download-"));
   const archive = path.join(tmp, archiveName);

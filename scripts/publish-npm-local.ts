@@ -46,8 +46,8 @@ if (!options.allowDirty) {
   }
 }
 
-if (!packageJson.repository?.url?.includes("github.com/backrunner/pumon")) {
-  fail("packages/procwatch/package.json repository.url must point to github.com/backrunner/pumon.");
+if (!packageJson.repository?.url?.includes("github.com/backrunner/procwatch")) {
+  fail("packages/procwatch/package.json repository.url must point to github.com/backrunner/procwatch.");
 }
 
 if (!options.skipReleaseCheck) {
@@ -121,7 +121,7 @@ function valueAfter(args: string[], index: number, flag: string): string {
 }
 
 async function assertReleaseAssets(version: string): Promise<void> {
-  const releaseUrl = `https://api.github.com/repos/backrunner/pumon/releases/tags/v${version}`;
+  const releaseUrl = `https://api.github.com/repos/backrunner/procwatch/releases/tags/v${version}`;
   console.log(`Checking GitHub Release assets for v${version}.`);
   const response = await fetch(releaseUrl, {
     headers: { Accept: "application/vnd.github+json" }
