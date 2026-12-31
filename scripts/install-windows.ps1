@@ -36,7 +36,14 @@ if ([string]::IsNullOrWhiteSpace($LibDir)) {
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
-  $Latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest"
+  try {
+    $Latest = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repository/releases/latest"
+  } catch {
+    if ($_.Exception.Response.StatusCode -eq 404) {
+      throw "No stable Procwatch release found. Set PROCWATCH_VERSION to a published version from https://github.com/$Repository/releases."
+    }
+    throw
+  }
   $Version = $Latest.tag_name
 }
 
@@ -120,7 +127,7 @@ try {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $PathParts = @()
     if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
-      $PathParts = $UserPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+      $PathParts = @($UserPath.Split(";") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     }
     if ($PathParts -notcontains $InstallDir) {
       $NewUserPath = (($PathParts + $InstallDir) -join ";")

@@ -8,7 +8,9 @@ Procwatch uses SemVer tags and npm dist-tags:
 
 The npm wrapper resolves the package version to the matching GitHub Release tag, downloads the platform archive, verifies `procwatch-v<version>-checksums.txt`, caches the native binary, and executes it.
 
-The wrapper also accepts `PROCWATCH_CHANNEL` / `PROMON_CHANNEL` as a guard for `stable`, `beta`, or `alpha`; the selected channel must match the installed package version. `PROCWATCH_RELEASE_VERSION` / `PROMON_RELEASE_VERSION` can override the exact release tag for release smoke testing.
+The wrapper accepts `PROCWATCH_CHANNEL` / `PROMON_CHANNEL` as a guard for `stable`, `beta`, or `alpha`. The selected channel must match the resolved version. For release smoke testing, `PROCWATCH_RELEASE_VERSION` / `PROMON_RELEASE_VERSION` accepts an exact version with or without the leading `v`, such as `v1.2.3-beta.1`. This override forces a release binary even inside a development checkout.
+
+Without a version override, the linked development wrapper uses the workspace debug binary when present and prefers freshly built runtime assets in `packages/*/dist` over previously packaged vendor copies. The installed npm package uses its own vendor assets.
 
 GitHub Release archives include the native `procwatch` binary plus runtime JavaScript assets under `lib/procwatch`. Direct installers copy these assets next to the install prefix so JavaScript ecosystem config loading and cluster mode work without the npm wrapper.
 
@@ -17,6 +19,8 @@ Direct release-binary installers:
 - macOS: `scripts/install-macos.sh`
 - Linux: `scripts/install-linux.sh`
 - Windows: `scripts/install-windows.ps1`
+
+Direct installers request the latest stable GitHub release by default. To use a prerelease, set `PROCWATCH_VERSION` to a tag from [GitHub Releases](https://github.com/backrunner/procwatch/releases) and check that the target archive is listed. Earlier releases may include only a subset of the current matrix. On Unix, installation replaces the `procwatch` link itself if one exists, preserving the linked file.
 
 The published npm package must also include the Node-side runtime assets Procwatch needs at execution time:
 
@@ -61,9 +65,9 @@ CI and Release both call `.github/workflows/build.yml`. The native runner matrix
 
 Linux binaries target glibc 2.35 and newer. Windows ARM64 and musl Linux binaries are not published; the npm wrapper rejects unsupported Windows architectures before downloading.
 
-Each job installs Node support dependencies with `npm ci`, builds the committed JavaScript assets, runs Rust formatting/Clippy/tests with the lockfile, builds the release binary, and tests the extracted archive. Archive tests cover standalone start/stop, JS and TS configs/runtime, npm scripts, daemon autorestart and restore, concurrent starts, and cluster scale/reload. A packed npm test exercises download extraction, checksum rejection, cache reuse, cleanup, and installation across filesystem boundaries. Unix runners also execute `scripts/smoke.sh`.
+Each job installs Node support dependencies with `npm ci`, builds the committed JavaScript assets, runs Rust formatting/Clippy/tests with the lockfile, builds the release binary, and tests the extracted archive. Archive tests cover standalone start/stop, JS and TS configs/runtime, npm scripts, daemon autorestart and restore, concurrent starts, and cluster scale/reload. A packed npm test exercises version and channel validation, download extraction, checksum rejection, cache reuse, cleanup, installation across filesystem boundaries and development asset selection. Unix runners also test direct installation over a symlink in a temporary directory and execute `scripts/smoke.sh`.
 
-The release tag must exactly match the workspace and all Node package versions. npm publishing verifies all five uploaded archives against the published checksum file. The manual npm workflow also checks the requested dist-tag. npm publishing uses GitHub OIDC trusted publishing; the npm package must trust the corresponding repository and workflow filename (`release.yml` and/or `npm.yml`).
+The release tag must exactly match the workspace and all Node package versions. GitHub Actions verifies all five uploaded archives against the published checksum file before npm publication. The manual npm workflow and `scripts/publish-npm-local.ts` check the requested dist-tag against the version. The local script defaults to the matching tag and checks that all release files are listed. The workflows use GitHub OIDC trusted publishing. The npm package must trust the corresponding repository and workflow filename (`release.yml` and/or `npm.yml`).
 
 Homebrew updates run in a separate job after the GitHub Release upload. A branch protection failure in that job does not block npm publishing. The repository must allow the workflow's bot to update the formula, or that change must be applied through the repository's normal review process.
 

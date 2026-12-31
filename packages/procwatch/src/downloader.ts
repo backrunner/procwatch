@@ -17,7 +17,10 @@ export interface DownloadBinaryOptions {
 }
 
 export async function downloadBinary(options: DownloadBinaryOptions): Promise<string> {
-  const version = options.version;
+  const version = options.version.replace(/^v/, "");
+  if (!/^\d+\.\d+\.\d+(?:-(?:alpha|beta)\.\d+)?$/.test(version)) {
+    throw new Error("invalid release version. Expected a tag such as v1.2.3 or 1.2.3-beta.1");
+  }
   assertChannelMatchesVersion(
     process.env.PROCWATCH_CHANNEL || process.env.PROMON_CHANNEL,
     version

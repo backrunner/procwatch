@@ -12,37 +12,36 @@ import path from "node:path";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const packageRoot = path.resolve(here, "..");
 const repoRoot = path.resolve(packageRoot, "../..");
-const packageJson = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8"));
-const releaseVersion = process.env.PROCWATCH_RELEASE_VERSION || process.env.PROMON_RELEASE_VERSION || packageJson.version;
-requestedChannel(releaseVersion);
-const localBinary = path.join(repoRoot, "target", "debug", process.platform === "win32" ? "procwatch.exe" : "procwatch");
-const loader = resolveAsset(
-  path.join(packageRoot, "vendor", "node-support", "config-loader.js"),
-  path.join(repoRoot, "packages", "node-support", "dist", "config-loader.js")
-);
-const clusterShim = resolveAsset(
-  path.join(packageRoot, "vendor", "cluster-shim", "index.js"),
-  path.join(repoRoot, "packages", "cluster-shim", "dist", "index.js")
-);
+const isWorkspace = packageRoot === path.join(repoRoot, "packages", "procwatch")
+  && existsSync(path.join(repoRoot, "Cargo.toml"))
+  && existsSync(path.join(repoRoot, "crates", "procwatch-cli", "Cargo.toml"));
 
-const isWorkspace = existsSync(path.join(repoRoot, "Cargo.toml")) && existsSync(path.join(repoRoot, "crates", "procwatch-cli", "Cargo.toml"));
-const forceRelease = process.env.PROCWATCH_RELEASE_VERSION || process.env.PROMON_RELEASE_VERSION;
-const binary = isWorkspace && !forceRelease && existsSync(localBinary) ? localBinary : await ensureReleaseBinary(releaseVersion);
-const result = spawnSync(binary, process.argv.slice(2), {
-  stdio: "inherit",
-  env: {
-    ...process.env,
-    PROCWATCH_NODE_SUPPORT_LOADER: process.env.PROCWATCH_NODE_SUPPORT_LOADER || loader,
-    PROCWATCH_CLUSTER_SHIM: process.env.PROCWATCH_CLUSTER_SHIM || clusterShim
+try {
+  const packageJson = JSON.parse(readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+  const forceRelease = process.env.PROCWATCH_RELEASE_VERSION || process.env.PROMON_RELEASE_VERSION;
+  const releaseVersion = (forceRelease || packageJson.version).replace(/^v/, "");
+  if (!/^\d+\.\d+\.\d+(?:-(?:alpha|beta)\.\d+)?$/.test(releaseVersion)) {
+    throw new Error("invalid release version. Set PROCWATCH_RELEASE_VERSION to a tag such as v1.2.3 or 1.2.3-beta.1");
   }
-});
+  requestedChannel(releaseVersion);
+  const localBinary = path.join(repoRoot, "target", "debug", process.platform === "win32" ? "procwatch.exe" : "procwatch");
+  const useLocal = isWorkspace && !forceRelease && existsSync(localBinary);
+  const loader = process.env.PROCWATCH_NODE_SUPPORT_LOADER || process.env.PROMON_NODE_SUPPORT_LOADER
+    || resolveAsset("node-support", "config-loader.js", useLocal);
+  const clusterShim = process.env.PROCWATCH_CLUSTER_SHIM || process.env.PROMON_CLUSTER_SHIM
+    || resolveAsset("cluster-shim", "index.js", useLocal);
+  const binary = useLocal ? localBinary : await ensureReleaseBinary(releaseVersion);
+  const result = spawnSync(binary, process.argv.slice(2), {
+    stdio: "inherit",
+    env: { ...process.env, PROCWATCH_NODE_SUPPORT_LOADER: loader, PROCWATCH_CLUSTER_SHIM: clusterShim }
+  });
 
-if (result.error) {
-  console.error(result.error.message);
-  process.exit(1);
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
+} catch (error) {
+  console.error(`procwatch: ${error.message}`);
+  process.exitCode = 1;
 }
-
-process.exit(result.status ?? 1);
 
 async function ensureReleaseBinary(version) {
   const target = targetTriple();
@@ -121,10 +120,13 @@ function cacheRoot() {
   return path.join(process.env.XDG_CACHE_HOME || path.join(process.env.HOME || tmpdir(), ".cache"), "procwatch", "bin");
 }
 
-function resolveAsset(preferred, fallback) {
-  if (existsSync(preferred)) return preferred;
-  if (existsSync(fallback)) return fallback;
-  throw new Error(`required Procwatch runtime asset is missing: ${preferred}`);
+function resolveAsset(name, file, useLocal) {
+  const workspace = path.join(repoRoot, "packages", name, "dist", file);
+  const vendor = path.join(packageRoot, "vendor", name, file);
+  if (useLocal && existsSync(workspace)) return workspace;
+  if (existsSync(vendor)) return vendor;
+  if (isWorkspace && existsSync(workspace)) return workspace;
+  throw new Error(`required runtime asset is missing: ${vendor}`);
 }
 
 function download(url, dest) {

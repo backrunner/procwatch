@@ -27,6 +27,7 @@ const repoRoot = path.resolve(here, "..");
 const packageRoot = path.join(repoRoot, "packages", "procwatch");
 const packageJsonPath = path.join(packageRoot, "package.json");
 const packageJson = JSON.parse(readFileSync(packageJsonPath, "utf8")) as PackageJson;
+const defaultTag = packageJson.version.includes("-alpha.") ? "alpha" : packageJson.version.includes("-beta.") ? "beta" : "latest";
 const options = parseArgs(process.argv.slice(2));
 
 const expectedAssets = [
@@ -51,6 +52,8 @@ if (!options.allowDirty) {
 if (!packageJson.repository?.url?.includes("github.com/backrunner/procwatch")) {
   fail("packages/procwatch/package.json repository.url must point to github.com/backrunner/procwatch.");
 }
+
+command(process.execPath, ["scripts/check-release.mjs", "", options.tag], { cwd: repoRoot });
 
 if (!options.skipReleaseCheck) {
   await assertReleaseAssets(packageJson.version);
@@ -79,7 +82,7 @@ console.log(`Published ${packageJson.name}@${packageJson.version} with dist-tag 
 
 function parseArgs(args: string[]): Options {
   const options: Options = {
-    tag: "beta",
+    tag: defaultTag,
     yes: false,
     allowDirty: false,
     skipReleaseCheck: false
@@ -153,7 +156,7 @@ function command(
   });
 
   if (result.status !== 0) {
-    const commandText = [executable, ...args].join(" ");
+    const commandText = [executable, ...args.map((arg) => arg.startsWith("--otp=") ? "--otp=[redacted]" : arg)].join(" ");
     if (options.capture && result.stderr) process.stderr.write(result.stderr);
     fail(`command failed: ${commandText}`);
   }
@@ -166,7 +169,7 @@ function printHelp(): void {
   node --experimental-strip-types scripts/publish-npm-local.ts [options]
 
 Options:
-  --tag <tag>             npm dist-tag to publish with. Default: beta
+  --tag <tag>             npm dist-tag matching this release. Default: ${defaultTag}
   --yes, -y               Actually publish. Without this, the script only dry-runs.
   --otp <code>            Pass an npm 2FA one-time password to npm publish.
   --allow-dirty           Allow publishing from a dirty git worktree.

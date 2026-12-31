@@ -27,7 +27,10 @@ if [ "$(uname -s)" != "Linux" ]; then
 fi
 
 if [ -z "$VERSION" ]; then
-  latest_json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"
+  if ! latest_json="$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest")"; then
+    echo "Could not fetch a stable Procwatch release. Set PROCWATCH_VERSION to a published version from https://github.com/$REPO/releases." >&2
+    exit 1
+  fi
   VERSION="$(printf '%s\n' "$latest_json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | sed 's/^v//' | awk 'NF { print; exit }')"
 fi
 
@@ -56,8 +59,12 @@ ARCHIVE_NAME="procwatch-v$VERSION-$TARGET.tar.gz"
 CHECKSUM_NAME="procwatch-v$VERSION-checksums.txt"
 BASE_URL="https://github.com/$REPO/releases/download/v$VERSION"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/procwatch-install.XXXXXX")"
+STAGED_BINARY=""
 
 cleanup() {
+  if [ -n "$STAGED_BINARY" ]; then
+    rm -f "$STAGED_BINARY"
+  fi
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
@@ -94,8 +101,12 @@ else
 fi
 
 mkdir -p "$INSTALL_DIR"
-cp "$BINARY" "$INSTALL_DIR/procwatch"
-chmod 0755 "$INSTALL_DIR/procwatch"
+# Replacing a running binary in place can fail with ETXTBSY or alter a symlink target.
+STAGED_BINARY="$(mktemp "$INSTALL_DIR/.procwatch.XXXXXX")"
+cp "$BINARY" "$STAGED_BINARY"
+chmod 0755 "$STAGED_BINARY"
+mv -f "$STAGED_BINARY" "$INSTALL_DIR/procwatch"
+STAGED_BINARY=""
 
 ASSET_ROOT=""
 if [ -d "$EXTRACT_DIR/procwatch-v$VERSION-$TARGET/lib/procwatch" ]; then

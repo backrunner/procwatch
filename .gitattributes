@@ -1,0 +1,2 @@
+*.sh text eol=lf
+packages/procwatch/bin/*.js text eol=lf
