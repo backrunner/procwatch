@@ -9,3 +9,5 @@ authors.workspace = true
 procwatch-core = { path = "../procwatch-core" }
 tokio.workspace = true
 
+
+same-file = "1.0"

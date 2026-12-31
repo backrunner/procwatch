@@ -20,10 +20,14 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-use crate::{load_processes, remove_process, save_processes, upsert_process};
+use crate::ownership::lock_operation;
+use crate::{load_processes, remove_process_if_pid, update_process_if_pid, upsert_process};
+
+mod foreground;
+use foreground::run_app_foreground_inner;
 
 type LogWriterHandle = JoinHandle<std::io::Result<()>>;
-type LogWriterHandles = (LogWriterHandle, LogWriterHandle);
+type LogWriterHandles = Vec<LogWriterHandle>;
 
 #[derive(Debug, Clone, Copy)]
 enum LogCaptureMode {
@@ -97,7 +101,12 @@ async fn start_app_with_log_mode(
     app: &ResolvedAppSpec,
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
-    start_app_with_log_mode_and_restart_count(app, log_mode, None).await
+    let guard = lock_operation(&app.name).await?;
+    let process = start_app_with_log_mode_and_restart_count(app, log_mode, None).await?;
+    if matches!(log_mode, LogCaptureMode::PipeRotating) {
+        guard.retain_owner();
+    }
+    Ok(process)
 }
 
 async fn start_app_with_log_mode_and_restart_count(
@@ -323,166 +332,6 @@ pub async fn run_app_foreground_until_shutdown(
     run_app_foreground_inner(app, Some(shutdown)).await
 }
 
-async fn run_app_foreground_inner(
-    app: &ResolvedAppSpec,
-    mut shutdown: Option<watch::Receiver<bool>>,
-) -> ProcwatchResult<()> {
-    let mut restarts = 0_u32;
-    loop {
-        if shutdown_requested(shutdown.as_ref()) {
-            return Ok(());
-        }
-
-        let command = resolve_runtime_command(app)?;
-        let log_paths = ensure_log_paths(app, logs_dir())
-            .await
-            .map_err(ProcwatchError::Io)?;
-
-        let mut command_builder = Command::new(&command.program);
-        command_builder.env_clear();
-        command_builder
-            .args(&command.args)
-            .current_dir(&command.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        command_builder.envs(std::env::vars_os());
-        command_builder.envs(&command.env);
-        configure_process_group(&mut command_builder);
-        let mut child = command_builder.spawn().map_err(ProcwatchError::Io)?;
-        let pid = child.id().ok_or_else(|| {
-            ProcwatchError::Process(format!("failed to read pid for {}", app.name))
-        })?;
-        let (stdout_log, stderr_log) = foreground_log_writers(app, &mut child, &log_paths)?;
-        let process = ManagedProcess {
-            name: app.name.clone(),
-            pid,
-            status: ProcessStatus::Running,
-            cwd: command.cwd.clone(),
-            command: command.clone(),
-            started_at: Utc::now(),
-            out_log: log_paths.out.clone(),
-            err_log: log_paths.err.clone(),
-            restart_count: restarts,
-            ..ManagedProcess::default()
-        };
-        upsert_process(process.clone()).await?;
-        let started = std::time::Instant::now();
-        let memory_limit = app
-            .max_memory_restart
-            .as_deref()
-            .map(parse_memory_limit)
-            .transpose()?;
-        let interval_restart = app
-            .cron_restart
-            .as_deref()
-            .map(parse_restart_delay)
-            .transpose()?;
-
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(ProcwatchError::Io)? {
-                break status;
-            }
-
-            if let Some(shutdown) = shutdown.as_mut() {
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_ok() && *shutdown.borrow() {
-                            terminate_process_tree(pid).await.map_err(ProcwatchError::Io)?;
-                            sleep(Duration::from_millis(500)).await;
-                            if is_process_alive(pid) {
-                                force_kill_process_tree(pid)
-                                    .await
-                                    .map_err(ProcwatchError::Io)?;
-                            }
-                            break child.wait().await.map_err(ProcwatchError::Io)?;
-                        }
-                    }
-                    _ = sleep(Duration::from_millis(500)) => {}
-                }
-            } else {
-                sleep(Duration::from_millis(500)).await;
-            }
-
-            if let Some(limit) = memory_limit {
-                if process_memory_bytes(pid) > limit {
-                    terminate_process_tree(pid)
-                        .await
-                        .map_err(ProcwatchError::Io)?;
-                    sleep(Duration::from_millis(500)).await;
-                    if is_process_alive(pid) {
-                        force_kill_process_tree(pid)
-                            .await
-                            .map_err(ProcwatchError::Io)?;
-                    }
-                    break child.wait().await.map_err(ProcwatchError::Io)?;
-                }
-            }
-
-            if let Some(interval) = interval_restart {
-                if started.elapsed() >= interval {
-                    terminate_process_tree(pid)
-                        .await
-                        .map_err(ProcwatchError::Io)?;
-                    sleep(Duration::from_millis(500)).await;
-                    if is_process_alive(pid) {
-                        force_kill_process_tree(pid)
-                            .await
-                            .map_err(ProcwatchError::Io)?;
-                    }
-                    break child.wait().await.map_err(ProcwatchError::Io)?;
-                }
-            }
-        };
-        wait_log_writer(stdout_log).await?;
-        wait_log_writer(stderr_log).await?;
-        remove_process(&app.name).await?;
-
-        if shutdown_requested(shutdown.as_ref()) {
-            return Ok(());
-        }
-
-        if status.success() || !app.restart.autorestart {
-            return Ok(());
-        }
-
-        restarts += 1;
-        if let Some(max) = app.restart.max_restarts {
-            if restarts > max {
-                return Err(ProcwatchError::Process(format!(
-                    "app {} exceeded max_restarts={max}",
-                    app.name
-                )));
-            }
-        }
-
-        let mut delay = app.restart.restart_delay_ms.unwrap_or(1000);
-        let unstable_window = app.restart.unstable_startup_window_ms.unwrap_or(0);
-        if unstable_window > 0
-            && started.elapsed() <= Duration::from_millis(unstable_window)
-            && restarts > 0
-        {
-            delay = delay.saturating_mul(2_u64.pow(restarts.min(6)));
-        }
-        if let Some(shutdown) = shutdown.as_mut() {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_ok() && *shutdown.borrow() {
-                        return Ok(());
-                    }
-                }
-                _ = sleep(Duration::from_millis(delay)) => {}
-            }
-        } else {
-            sleep(Duration::from_millis(delay)).await;
-        }
-    }
-}
-
-fn shutdown_requested(shutdown: Option<&watch::Receiver<bool>>) -> bool {
-    shutdown.map(|receiver| *receiver.borrow()).unwrap_or(false)
-}
-
 fn spawn_exit_recorder(name: String, pid: u32, mut child: tokio::process::Child) {
     tokio::spawn(async move {
         match child.wait().await {
@@ -503,31 +352,24 @@ async fn record_process_exit(
     pid: u32,
     status: std::process::ExitStatus,
 ) -> ProcwatchResult<()> {
-    let mut processes = load_processes().await?;
-    let Some(process) = processes
-        .iter_mut()
-        .find(|process| process.name == name && process.pid == pid)
-    else {
-        return Ok(());
-    };
-
-    process.status = if status.success() {
-        ProcessStatus::Stopped
-    } else {
-        ProcessStatus::Unknown
-    };
-    process.last_exit_code = status.code();
-    process.last_exit_signal = exit_signal(&status);
-    process.last_exit_at = Some(Utc::now());
-    process.uptime_ms = Some(
-        Utc::now()
-            .signed_duration_since(process.started_at)
-            .to_std()
-            .unwrap_or_default()
-            .as_millis() as u64,
-    );
-    save_processes(&processes).await?;
-    Ok(())
+    update_process_if_pid(name.to_string(), pid, move |process| {
+        process.status = if status.success() {
+            ProcessStatus::Stopped
+        } else {
+            ProcessStatus::Unknown
+        };
+        process.last_exit_code = status.code();
+        process.last_exit_signal = exit_signal(&status);
+        let now = Utc::now();
+        process.last_exit_at = Some(now);
+        process.uptime_ms = Some(
+            now.signed_duration_since(process.started_at)
+                .to_std()
+                .unwrap_or_default()
+                .as_millis() as u64,
+        );
+    })
+    .await
 }
 
 fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
@@ -549,14 +391,7 @@ fn start_background_log_writers(
     child: &mut tokio::process::Child,
     log_paths: &procwatch_logging::LogPaths,
 ) -> ProcwatchResult<()> {
-    let stdout = child.stdout.take().ok_or_else(|| {
-        ProcwatchError::Process(format!("failed to capture stdout for {}", app.name))
-    })?;
-    let stderr = child.stderr.take().ok_or_else(|| {
-        ProcwatchError::Process(format!("failed to capture stderr for {}", app.name))
-    })?;
-    spawn_log_writer(app, stdout, log_paths.out.clone());
-    spawn_log_writer(app, stderr, log_paths.err.clone());
+    let _ = foreground_log_writers(app, child, log_paths)?;
     Ok(())
 }
 
@@ -571,10 +406,17 @@ fn foreground_log_writers(
     let stderr = child.stderr.take().ok_or_else(|| {
         ProcwatchError::Process(format!("failed to capture stderr for {}", app.name))
     })?;
-    Ok((
+    if log_paths.out == log_paths.err {
+        return Ok(vec![spawn_log_writer(
+            app,
+            procwatch_logging::merge_readers(stdout, stderr),
+            log_paths.out.clone(),
+        )]);
+    }
+    Ok(vec![
         spawn_log_writer(app, stdout, log_paths.out.clone()),
         spawn_log_writer(app, stderr, log_paths.err.clone()),
-    ))
+    ])
 }
 
 fn spawn_log_writer<R>(
@@ -661,15 +503,26 @@ fn parse_duration_ms(value: &str) -> ProcwatchResult<Duration> {
         .map_err(|_| ProcwatchError::Config(format!("invalid restart interval: {value}")))?;
     let millis = match unit.trim().to_ascii_lowercase().as_str() {
         "" | "ms" => number,
-        "s" | "sec" | "secs" => number * 1000,
-        "m" | "min" | "mins" => number * 60 * 1000,
-        "h" | "hr" | "hrs" => number * 60 * 60 * 1000,
+        "s" | "sec" | "secs" => number.checked_mul(1000).ok_or_else(|| {
+            ProcwatchError::Config(format!("restart interval too large: {value}"))
+        })?,
+        "m" | "min" | "mins" => number.checked_mul(60 * 1000).ok_or_else(|| {
+            ProcwatchError::Config(format!("restart interval too large: {value}"))
+        })?,
+        "h" | "hr" | "hrs" => number.checked_mul(60 * 60 * 1000).ok_or_else(|| {
+            ProcwatchError::Config(format!("restart interval too large: {value}"))
+        })?,
         _ => {
             return Err(ProcwatchError::Config(format!(
                 "cron_restart currently accepts intervals such as 30s, 5m, or 1h: {value}"
             )))
         }
     };
+    if millis == 0 {
+        return Err(ProcwatchError::Config(
+            "restart interval must be positive".into(),
+        ));
+    }
     Ok(Duration::from_millis(millis))
 }
 
@@ -827,7 +680,18 @@ fn process_memory_bytes(pid: u32) -> u64 {
 }
 
 pub async fn stop_app(name: &str) -> ProcwatchResult<Option<ManagedProcess>> {
-    let Some(process) = remove_process(name).await? else {
+    let guard = lock_operation(name).await?;
+    let stopped = stop_app_unlocked(name).await?;
+    guard.release_owner();
+    Ok(stopped)
+}
+
+async fn stop_app_unlocked(name: &str) -> ProcwatchResult<Option<ManagedProcess>> {
+    let Some(process) = load_processes()
+        .await?
+        .into_iter()
+        .find(|process| process.name == name)
+    else {
         return Ok(None);
     };
 
@@ -842,32 +706,24 @@ pub async fn stop_app(name: &str) -> ProcwatchResult<Option<ManagedProcess>> {
                 .map_err(ProcwatchError::Io)?;
         }
     }
+    remove_process_if_pid(process.name.clone(), process.pid).await?;
     Ok(Some(process))
 }
 
 pub async fn stop_all() -> ProcwatchResult<Vec<ManagedProcess>> {
-    let processes = load_processes().await?;
-    save_processes(&[]).await?;
-    for process in &processes {
-        if is_managed_process_alive(process) {
-            terminate_process_tree(process.pid)
-                .await
-                .map_err(ProcwatchError::Io)?;
-            sleep(Duration::from_millis(700)).await;
-            if is_managed_process_alive(process) {
-                force_kill_process_tree(process.pid)
-                    .await
-                    .map_err(ProcwatchError::Io)?;
-            }
+    let mut stopped = Vec::new();
+    for process in load_processes().await? {
+        if let Some(process) = stop_app(&process.name).await? {
+            stopped.push(process);
         }
     }
-    Ok(processes)
+    Ok(stopped)
 }
 
-fn configure_process_group(command: &mut Command) {
+fn configure_process_group(_command: &mut Command) {
     #[cfg(unix)]
     {
-        command.process_group(0);
+        _command.process_group(0);
     }
 }
 
@@ -895,13 +751,11 @@ fn is_managed_process_alive(process: &ManagedProcess) -> bool {
 }
 
 pub async fn restart_app(app: &ResolvedAppSpec) -> ProcwatchResult<ManagedProcess> {
-    let _ = stop_app(&app.name).await?;
-    start_app(app).await
+    restart_app_with_log_mode(app, LogCaptureMode::DirectFile).await
 }
 
 pub async fn restart_app_supervised(app: &ResolvedAppSpec) -> ProcwatchResult<ManagedProcess> {
-    let _ = stop_app(&app.name).await?;
-    start_app_supervised(app).await
+    restart_app_with_log_mode(app, LogCaptureMode::PipeRotating).await
 }
 
 pub async fn reload_app(app: &ResolvedAppSpec) -> ProcwatchResult<ManagedProcess> {
@@ -916,13 +770,25 @@ async fn reload_app_with_log_mode(
     app: &ResolvedAppSpec,
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
+    let guard = lock_operation(&app.name).await?;
+    let result = reload_app_with_log_mode_unlocked(app, log_mode).await?;
+    if matches!(log_mode, LogCaptureMode::PipeRotating) {
+        guard.retain_owner();
+    }
+    Ok(result)
+}
+
+async fn reload_app_with_log_mode_unlocked(
+    app: &ResolvedAppSpec,
+    log_mode: LogCaptureMode,
+) -> ProcwatchResult<ManagedProcess> {
     if cluster_control(app, ClusterControlRequest::Reload)
         .await?
         .is_some()
     {
         return managed_process_for_app(app).await;
     }
-    restart_app_with_log_mode(app, log_mode).await
+    restart_app_unlocked(app, log_mode).await
 }
 
 pub async fn scale_app(app: &ResolvedAppSpec) -> ProcwatchResult<ManagedProcess> {
@@ -937,21 +803,45 @@ async fn scale_app_with_log_mode(
     app: &ResolvedAppSpec,
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
-    let instances = resolve_instances(&app.instances);
+    let guard = lock_operation(&app.name).await?;
+    let result = scale_app_with_log_mode_unlocked(app, log_mode).await?;
+    if matches!(log_mode, LogCaptureMode::PipeRotating) {
+        guard.retain_owner();
+    }
+    Ok(result)
+}
+
+async fn scale_app_with_log_mode_unlocked(
+    app: &ResolvedAppSpec,
+    log_mode: LogCaptureMode,
+) -> ProcwatchResult<ManagedProcess> {
+    let instances = resolve_instances(&app.instances)?;
     if cluster_control(app, ClusterControlRequest::Scale { instances })
         .await?
         .is_some()
     {
         return managed_process_for_app(app).await;
     }
-    restart_app_with_log_mode(app, log_mode).await
+    restart_app_unlocked(app, log_mode).await
 }
 
 async fn restart_app_with_log_mode(
     app: &ResolvedAppSpec,
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
-    let previous = stop_app(&app.name).await?;
+    let guard = lock_operation(&app.name).await?;
+    let result = restart_app_unlocked(app, log_mode).await?;
+    if matches!(log_mode, LogCaptureMode::PipeRotating) {
+        guard.retain_owner();
+    }
+    Ok(result)
+}
+
+async fn restart_app_unlocked(
+    app: &ResolvedAppSpec,
+    log_mode: LogCaptureMode,
+) -> ProcwatchResult<ManagedProcess> {
+    let previous = stop_app_unlocked(&app.name).await?;
     let restart_count = previous
         .as_ref()
         .map(|process| process.restart_count.saturating_add(1));
@@ -1047,12 +937,14 @@ async fn cluster_control(
     }
 
     let mut line = String::new();
-    let bytes_read = match timeout(Duration::from_secs(3), reader.read_line(&mut line)).await {
+    let bytes_read = match timeout(Duration::from_secs(55), reader.read_line(&mut line)).await {
         Ok(Ok(bytes_read)) => bytes_read,
         Ok(Err(error)) => return Err(ProcwatchError::Io(error)),
         Err(_) => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Ok(None);
+            return Err(ProcwatchError::Process(format!(
+                "cluster control timed out for {}; the requested operation may still be running",
+                app.name
+            )));
         }
     };
     if bytes_read == 0 {
@@ -1086,19 +978,17 @@ fn cluster_control_wire_request(
 
 pub async fn list_apps() -> ProcwatchResult<Vec<ManagedProcess>> {
     let mut processes = load_processes().await?;
-    let mut system = sysinfo::System::new();
-    let pids: Vec<_> = processes
-        .iter()
-        .map(|process| sysinfo::Pid::from_u32(process.pid))
-        .collect();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), true);
+    let metrics = procwatch_platform::sample_process_metrics(
+        processes.iter().map(|process| process.pid).collect(),
+    )
+    .await;
     for process in &mut processes {
         if is_managed_process_alive(process) {
             process.status = ProcessStatus::Running;
-            if let Some(snapshot) = system.process(sysinfo::Pid::from_u32(process.pid)) {
-                process.uptime_ms = Some(snapshot.run_time().saturating_mul(1000));
-                process.memory_bytes = Some(snapshot.memory());
-                process.cpu_percent = Some(snapshot.cpu_usage());
+            if let Some(snapshot) = metrics.get(&process.pid) {
+                process.uptime_ms = Some(snapshot.uptime_ms);
+                process.memory_bytes = Some(snapshot.memory_bytes);
+                process.cpu_percent = Some(snapshot.cpu_percent);
             }
         } else if !matches!(process.status, ProcessStatus::Stopped) {
             process.status = ProcessStatus::Unknown;
@@ -1108,18 +998,18 @@ pub async fn list_apps() -> ProcwatchResult<Vec<ManagedProcess>> {
 }
 
 pub async fn prune_stale_processes() -> ProcwatchResult<Vec<ManagedProcess>> {
-    let mut active = Vec::new();
     let mut stale = Vec::new();
     for mut process in load_processes().await? {
         if is_managed_process_alive(&process) {
             process.status = ProcessStatus::Running;
-            active.push(process);
+            continue;
         } else {
             process.status = ProcessStatus::Unknown;
-            stale.push(process);
+            if remove_process_if_pid(process.name.clone(), process.pid).await? {
+                stale.push(process);
+            }
         }
     }
-    save_processes(&active).await?;
     Ok(stale)
 }
 
@@ -1133,6 +1023,12 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn rejects_zero_and_overflowing_restart_intervals() {
+        assert!(parse_duration_ms("0s").is_err());
+        assert!(parse_duration_ms("18446744073709551615h").is_err());
+    }
 
     #[test]
     fn parses_memory_units() {

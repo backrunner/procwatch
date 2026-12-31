@@ -4,6 +4,8 @@ use procwatch_core::{ProcwatchError, ProcwatchResult};
 use tokio::process::Command;
 use which::which;
 
+use crate::assets;
+
 pub async fn load_js_config(path: &Path) -> ProcwatchResult<serde_json::Value> {
     let loader = loader_path()?;
     let node = node_executable()?;
@@ -85,35 +87,5 @@ fn config_loader_candidates(path: &Path) -> Vec<Vec<&'static str>> {
 }
 
 fn loader_path() -> ProcwatchResult<PathBuf> {
-    if let Some(path) = std::env::var_os("PROCWATCH_NODE_SUPPORT_LOADER")
-        .or_else(|| std::env::var_os("PROMON_NODE_SUPPORT_LOADER"))
-        .map(PathBuf::from)
-    {
-        if path.exists() {
-            return Ok(path);
-        }
-        return Err(ProcwatchError::Config(format!(
-            "configured node support loader points to missing file: {}",
-            path.display()
-        )));
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace = manifest_dir
-        .parent()
-        .and_then(|path| path.parent())
-        .ok_or_else(|| ProcwatchError::Config("cannot resolve workspace root".to_string()))?;
-    let loader = workspace
-        .join("packages")
-        .join("node-support")
-        .join("dist")
-        .join("config-loader.js");
-    if loader.exists() {
-        Ok(loader)
-    } else {
-        Err(ProcwatchError::Config(format!(
-            "node support config loader not found at {}",
-            loader.display()
-        )))
-    }
+    assets::node_support_loader_path().map_err(|error| ProcwatchError::Config(error.message()))
 }

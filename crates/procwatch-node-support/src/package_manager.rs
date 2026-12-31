@@ -11,7 +11,31 @@ pub struct PackageJson {
 }
 
 pub fn read_package_json(cwd: &Path) -> ProcwatchResult<Option<PackageJson>> {
-    let path = cwd.join("package.json");
+    read_package_json_at(cwd)
+}
+
+pub fn package_manager_from_workspace(
+    cwd: &Path,
+    package: Option<&PackageJson>,
+) -> ProcwatchResult<Option<String>> {
+    if let Some(manager) = package_manager_from_package_json(package) {
+        return Ok(Some(manager));
+    }
+
+    for dir in cwd.ancestors().skip(1) {
+        let Some(package) = read_package_json_at(dir)? else {
+            continue;
+        };
+        if let Some(manager) = package_manager_from_package_json(Some(&package)) {
+            return Ok(Some(manager));
+        }
+    }
+
+    Ok(None)
+}
+
+fn read_package_json_at(dir: &Path) -> ProcwatchResult<Option<PackageJson>> {
+    let path = dir.join("package.json");
     if !path.exists() {
         return Ok(None);
     }

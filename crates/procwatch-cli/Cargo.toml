@@ -13,7 +13,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true
-globset.workspace = true
 procwatch-config = { path = "../procwatch-config" }
 procwatch-core = { path = "../procwatch-core" }
 procwatch-logging = { path = "../procwatch-logging" }

@@ -1,3 +1,7 @@
+mod service_definition;
+mod service_environment;
+mod watch_command;
+use service_definition::service_file_content;
 use std::{io, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
@@ -7,14 +11,14 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use procwatch_config::{find_config, load_config};
 use procwatch_core::{
     AppSpec, ExecMode, Instances, ManagedProcess, ProcessStatus, ProcwatchConfig, ResolvedAppSpec,
 };
-use procwatch_logging::tail_file;
+use procwatch_logging::{tail_file, LogFollower};
 use procwatch_node_support::{resolve_instances, resolve_runtime_command, validate_runtime};
 use procwatch_platform::{find_program, logs_dir, procwatch_home, state_dir};
+use procwatch_process::WatchState;
 use procwatch_process::{
     list_apps, load_desired_apps, policy_restart_reason, prune_stale_processes, reload_app,
     reload_app_supervised, restart_app, restart_app_supervised, restart_backoff_remaining_now,
@@ -34,18 +38,14 @@ use tokio::sync::{watch, Mutex};
 use tokio::task::JoinSet;
 
 type DesiredApps = Arc<Mutex<Vec<ResolvedAppSpec>>>;
+
+struct DaemonControl {
+    operation: Mutex<()>,
+    shutdown: watch::Sender<bool>,
+    watchers: Mutex<std::collections::BTreeMap<String, WatchState>>,
+}
 const IPC_VERSION: u16 = 1;
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const DEFAULT_WATCH_IGNORES: &[&str] = &[
-    ".git",
-    ".procwatch",
-    "node_modules",
-    "target",
-    "**/.git/**",
-    "**/.procwatch/**",
-    "**/node_modules/**",
-    "**/target/**",
-];
 
 #[derive(Debug, Parser)]
 #[command(
@@ -60,6 +60,8 @@ struct Cli {
     env: Option<String>,
     #[command(subcommand)]
     command: Commands,
+    #[arg(long, global = true, hide = true)]
+    service_env: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -122,9 +124,18 @@ enum Commands {
     List,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(path) = &cli.service_env {
+        service_environment::restore(path)?;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_cli(cli))
+}
+
+async fn run_cli(cli: Cli) -> Result<()> {
     if let Some(env) = cli.env.as_ref().filter(|value| !value.trim().is_empty()) {
         std::env::set_var("PROCWATCH_ENV", env);
         std::env::set_var("PROMON_ENV", env);
@@ -303,6 +314,9 @@ async fn init(output: PathBuf, json: bool) -> Result<()> {
 fn validate_app(app: &ResolvedAppSpec) -> Result<()> {
     validate_runtime(app)?;
     validate_restart_policy(app)?;
+    if app.watch.enabled {
+        WatchState::new(app.clone())?;
+    }
     Ok(())
 }
 
@@ -942,36 +956,21 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
         return Ok(());
     }
 
+    let mut offsets = std::collections::BTreeMap::new();
     for process in selected {
-        println!(
-            "==> {} stdout ({})",
-            process.name,
-            process.out_log.display()
-        );
-        for line in tail_file(&process.out_log, lines).await? {
-            println!("{}", decorate_log_line(&process, "stdout", &line));
-        }
-        println!(
-            "==> {} stderr ({})",
-            process.name,
-            process.err_log.display()
-        );
-        for line in tail_file(&process.err_log, lines).await? {
-            println!("{}", decorate_log_line(&process, "stderr", &line));
+        for (stream, path) in [("stdout", &process.out_log), ("stderr", &process.err_log)] {
+            if offsets.contains_key(path) {
+                continue;
+            }
+            let (follower, initial) = LogFollower::with_tail(path, lines).await?;
+            println!("==> {} {} ({})", process.name, stream, path.display());
+            for line in initial {
+                println!("{}", decorate_log_line(&process, stream, &line));
+            }
+            offsets.insert(path.clone(), follower);
         }
     }
     if follow {
-        let mut offsets = std::collections::BTreeMap::new();
-        for process in list_apps().await? {
-            offsets.insert(
-                process.out_log.clone(),
-                log_follow_state(&process.out_log).await,
-            );
-            offsets.insert(
-                process.err_log.clone(),
-                log_follow_state(&process.err_log).await,
-            );
-        }
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let processes = list_apps().await?;
@@ -981,7 +980,9 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
                     .unwrap_or(true)
             }) {
                 print_new_log_bytes(&process, "stdout", &process.out_log, &mut offsets).await?;
-                print_new_log_bytes(&process, "stderr", &process.err_log, &mut offsets).await?;
+                if process.err_log != process.out_log {
+                    print_new_log_bytes(&process, "stderr", &process.err_log, &mut offsets).await?;
+                }
             }
         }
     }
@@ -1161,7 +1162,6 @@ async fn daemon_start(config: Option<PathBuf>, json: bool) -> Result<()> {
         .stderr(std::process::Stdio::from(err))
         .spawn()?;
     let pid = child.id();
-    tokio::fs::write(dir.join("daemon.pid"), pid.to_string()).await?;
     wait_for_daemon_ready().await?;
     if json {
         print_json(serde_json::json!({ "pid": pid, "config": config, "apps": apps }))?;
@@ -1184,7 +1184,6 @@ async fn daemon_stop(json: bool) -> Result<()> {
         return Ok(());
     };
     let _ = send_ipc(IpcRequest::Shutdown).await;
-    procwatch_platform::terminate_process(pid).await?;
     wait_for_process_exit(pid, 30, std::time::Duration::from_millis(100)).await;
     if procwatch_platform::is_process_alive(pid) {
         procwatch_platform::force_kill_process(pid).await?;
@@ -1225,10 +1224,16 @@ async fn daemon_status(json: bool) -> Result<()> {
 
 async fn daemon_pid() -> Option<u32> {
     let pid_path = procwatch_home().join("daemon").join("daemon.pid");
-    tokio::fs::read_to_string(&pid_path)
+    let pid = tokio::fs::read_to_string(&pid_path)
         .await
         .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .and_then(|raw| raw.trim().parse::<u32>().ok())?;
+    if pid <= 1 || !procwatch_platform::is_process_alive(pid) {
+        return None;
+    }
+    let command = procwatch_platform::process_command(pid)?;
+    (command.contains("procwatch") && command.contains("daemon") && command.contains("run"))
+        .then_some(pid)
 }
 
 async fn wait_for_daemon_ready() -> Result<()> {
@@ -1263,24 +1268,55 @@ async fn daemon_ipc(request: IpcRequest, json: bool) -> Result<()> {
 }
 
 async fn daemon_run(config: PathBuf) -> Result<()> {
+    let config = std::fs::canonicalize(config)?;
     let config_apps = load_config_apps(&config).await?;
+    let _daemon_lock = procwatch_platform::lock_daemon()
+        .context("another daemon is already running for this PROCWATCH_HOME")?;
+    let listener = bind_ipc().await?;
+    tokio::fs::write(
+        procwatch_home().join("daemon/daemon.pid"),
+        std::process::id().to_string(),
+    )
+    .await?;
     let mut apps = load_desired_apps().await?;
     merge_app_specs(&mut apps, config_apps);
+    let watchers = watch_command::watchers(&apps)?;
     for app in &apps {
         validate_app(app)?;
-        start_app_supervised(app).await?;
     }
-    save_desired_apps(&apps).await?;
+    let mut started = Vec::new();
+    for app in &apps {
+        if let Err(error) = start_app_supervised(app).await {
+            let _ = watch_command::stop_apps(&started).await;
+            cleanup_ipc_file().await;
+            return Err(error.into());
+        }
+        started.push(app.clone());
+    }
+    if let Err(error) = save_desired_apps(&apps).await {
+        let _ = watch_command::stop_apps(&started).await;
+        return Err(error.into());
+    }
     let desired = Arc::new(Mutex::new(apps));
 
-    let listener = bind_ipc().await?;
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let control = Arc::new(DaemonControl {
+        operation: Mutex::new(()),
+        shutdown: shutdown_tx,
+        watchers: Mutex::new(watchers),
+    });
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = tick.tick() => {
+                let _operation = control.operation.lock().await;
+                if *shutdown_rx.borrow() { break; }
                 let apps = desired.lock().await.clone();
+                if let Err(error) = watch_command::reconcile_watches(&apps, &mut *control.watchers.lock().await).await {
+                    eprintln!("failed to reconcile file watchers: {error}");
+                }
                 let processes = match list_apps().await {
                     Ok(processes) => processes,
                     Err(error) => {
@@ -1330,17 +1366,20 @@ async fn daemon_run(config: PathBuf) -> Result<()> {
             result = accept_ipc(&listener) => {
                 if let Ok(stream) = result {
                     let desired = desired.clone();
+                    let control = control.clone();
                     tokio::spawn(async move {
-                        let _ = handle_ipc(stream, desired).await;
+                        let _ = handle_ipc(stream, desired, control).await;
                     });
                 }
             }
-            _ = &mut shutdown => {
-                let _ = stop_all().await;
-                break;
-            },
+            _ = &mut shutdown => break,
+            _ = shutdown_rx.changed() => break,
         }
     }
+    let _operation = control.operation.lock().await;
+    watch_command::stop_apps(&desired.lock().await).await?;
+    cleanup_ipc_file().await;
+    let _ = tokio::fs::remove_file(procwatch_home().join("daemon/daemon.pid")).await;
     Ok(())
 }
 
@@ -1439,7 +1478,24 @@ fn procwatch_service_main_inner() -> Result<()> {
             .recv_timeout(std::time::Duration::from_millis(500))
             .is_ok()
         {
-            terminate_windows_child(child.id());
+            status_handle
+                .set_service_status(windows_service_status(
+                    ServiceState::StopPending,
+                    ServiceControlAccept::empty(),
+                ))
+                .map_err(|error| anyhow::anyhow!("failed to set stop status: {error}"))?;
+            // Ask the daemon to drain apps and preserve desired state first.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            let _ = runtime.block_on(send_ipc(IpcRequest::Shutdown));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while child.try_wait()?.is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if child.try_wait()?.is_none() {
+                terminate_windows_child(&mut child)?;
+            }
             let _ = child.wait();
             break;
         }
@@ -1469,18 +1525,22 @@ fn windows_service_status(
         controls_accepted,
         exit_code: windows_service::service::ServiceExitCode::Win32(0),
         checkpoint: 0,
-        wait_hint: std::time::Duration::from_secs(10),
+        wait_hint: std::time::Duration::from_secs(75),
         process_id: None,
     }
 }
 
 #[cfg(windows)]
-fn terminate_windows_child(pid: u32) {
+fn terminate_windows_child(child: &mut std::process::Child) -> Result<()> {
     let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T"])
+        .args(["/PID", &child.id().to_string(), "/T", "/F"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+    }
+    Ok(())
 }
 
 async fn tui(config: Option<PathBuf>) -> Result<()> {
@@ -1964,7 +2024,10 @@ async fn tui_scale_selected(model: &mut TuiModel, delta: i32) -> String {
         return format!("{} is not a cluster app", app.name);
     }
 
-    let current = resolve_instances(&app.instances) as i32;
+    let current = match resolve_instances(&app.instances) {
+        Ok(current) => current as i32,
+        Err(error) => return format!("scale failed: {error}"),
+    };
     let next = (current + delta).clamp(1, u16::MAX as i32) as u16;
     if next as i32 == current {
         return format!("{} already has {current} worker(s)", app.name);
@@ -2139,6 +2202,7 @@ type IpcStream = tokio::net::UnixStream;
 #[cfg(windows)]
 struct IpcListener {
     pipe_name: String,
+    server: Mutex<tokio::net::windows::named_pipe::NamedPipeServer>,
 }
 
 #[cfg(windows)]
@@ -2225,8 +2289,13 @@ async fn bind_ipc() -> Result<IpcListener> {
 
 #[cfg(windows)]
 async fn bind_ipc() -> Result<IpcListener> {
+    let pipe_name = ipc_pipe_name();
+    let server = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)?;
     Ok(IpcListener {
-        pipe_name: ipc_pipe_name(),
+        pipe_name,
+        server: Mutex::new(server),
     })
 }
 
@@ -2238,10 +2307,11 @@ async fn accept_ipc(listener: &IpcListener) -> Result<IpcStream> {
     }
     #[cfg(windows)]
     {
-        let server =
-            tokio::net::windows::named_pipe::ServerOptions::new().create(&listener.pipe_name)?;
+        let mut server = listener.server.lock().await;
         server.connect().await?;
-        Ok(IpcStream::Server(server))
+        let next =
+            tokio::net::windows::named_pipe::ServerOptions::new().create(&listener.pipe_name)?;
+        Ok(IpcStream::Server(std::mem::replace(&mut *server, next)))
     }
 }
 
@@ -2252,12 +2322,26 @@ async fn connect_ipc() -> Result<IpcStream> {
     }
     #[cfg(windows)]
     {
-        let client = tokio::net::windows::named_pipe::ClientOptions::new().open(ipc_pipe_name())?;
-        Ok(IpcStream::Client(client))
+        for attempt in 0..300 {
+            match tokio::net::windows::named_pipe::ClientOptions::new().open(ipc_pipe_name()) {
+                Ok(client) => return Ok(IpcStream::Client(client)),
+                Err(error) if error.raw_os_error() == Some(231) && attempt < 299 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        unreachable!("named pipe attempts always return a client or error")
     }
 }
 
 async fn send_ipc(request: IpcRequest) -> Result<IpcResponse> {
+    tokio::time::timeout(std::time::Duration::from_secs(60), send_ipc_inner(request))
+        .await
+        .context("daemon IPC request timed out")?
+}
+
+async fn send_ipc_inner(request: IpcRequest) -> Result<IpcResponse> {
     let mut stream = connect_ipc().await?;
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2288,7 +2372,16 @@ async fn send_ipc(request: IpcRequest) -> Result<IpcResponse> {
     Ok(response)
 }
 
-async fn handle_ipc(stream: IpcStream, desired: DesiredApps) -> Result<()> {
+async fn stop_daemon_apps(desired: &DesiredApps) -> Result<Vec<ManagedProcess>> {
+    let apps = desired.lock().await.clone();
+    watch_command::stop_apps(&apps).await
+}
+
+async fn handle_ipc(
+    stream: IpcStream,
+    desired: DesiredApps,
+    control: Arc<DaemonControl>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).await?;
@@ -2313,8 +2406,13 @@ async fn handle_ipc(stream: IpcStream, desired: DesiredApps) -> Result<()> {
             return Ok(());
         }
     };
+    let _operation = control.operation.lock().await;
+    let shutting_down =
+        matches!(&envelope.request, IpcRequest::Shutdown) && envelope.version == IPC_VERSION;
     let request_id = envelope.request_id;
-    let response = if envelope.version != IPC_VERSION {
+    let mut response = if *control.shutdown.borrow() {
+        error_response(request_id, "daemon is shutting down".into())
+    } else if envelope.version != IPC_VERSION {
         error_response(
             request_id,
             format!(
@@ -2338,7 +2436,7 @@ async fn handle_ipc(stream: IpcStream, desired: DesiredApps) -> Result<()> {
                 ),
                 Err(error) => error_response(request_id, error.to_string()),
             },
-            IpcRequest::Shutdown => match stop_all().await {
+            IpcRequest::Shutdown => match stop_daemon_apps(&desired).await {
                 Ok(processes) => {
                     ok_response(request_id, serde_json::json!({ "stopped": processes }))
                 }
@@ -2346,7 +2444,7 @@ async fn handle_ipc(stream: IpcStream, desired: DesiredApps) -> Result<()> {
             },
             IpcRequest::Stop { name } => {
                 if name == "all" {
-                    match stop_all().await {
+                    match stop_daemon_apps(&desired).await {
                         Ok(processes) => {
                             {
                                 desired.lock().await.clear();
@@ -2408,10 +2506,22 @@ async fn handle_ipc(stream: IpcStream, desired: DesiredApps) -> Result<()> {
         }
     };
 
+    // Establish watcher baselines before acknowledging a mutation, so edits
+    // made immediately after the CLI returns cannot be missed on the next tick.
+    if response.ok && !shutting_down {
+        let apps = desired.lock().await.clone();
+        if let Err(error) = watch_command::sync_watches(&apps, &mut *control.watchers.lock().await)
+        {
+            response = error_response(response.request_id, error.to_string());
+        }
+    }
     let mut stream = reader.into_inner();
     stream
         .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
         .await?;
+    if shutting_down && response.ok {
+        let _ = control.shutdown.send(true);
+    }
     Ok(())
 }
 
@@ -2536,15 +2646,9 @@ fn error_response(request_id: String, error: String) -> IpcResponse {
     }
 }
 
+#[cfg(unix)]
 fn ipc_path() -> PathBuf {
-    #[cfg(unix)]
-    {
-        procwatch_home().join("daemon").join("procwatch.sock")
-    }
-    #[cfg(windows)]
-    {
-        procwatch_home().join("daemon")
-    }
+    procwatch_home().join("daemon").join("procwatch.sock")
 }
 
 #[cfg(windows)]
@@ -2590,6 +2694,7 @@ async fn service_install(config: Option<PathBuf>, json: bool) -> Result<()> {
         tokio::fs::create_dir_all(parent).await?;
     }
     tokio::fs::create_dir_all(service_runtime_dir()).await?;
+    service_environment::save()?;
     let content = service_file_content(&exe, &config)?;
     tokio::fs::write(&path, content).await?;
     if let Err(error) = service_post_install(&exe, &config).await {
@@ -2658,6 +2763,7 @@ async fn service_uninstall(json: bool) -> Result<()> {
         service_post_uninstall().await?;
     }
     let _ = tokio::fs::remove_file(service_metadata_path()).await;
+    let _ = tokio::fs::remove_file(service_environment::path()?).await;
     if json {
         print_json(serde_json::json!({ "removed": path }))?;
     } else {
@@ -2910,99 +3016,6 @@ async fn service_status_snapshot() -> Result<ServiceStatusSnapshot> {
     })
 }
 
-fn service_file_content(exe: &std::path::Path, config: &std::path::Path) -> Result<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let runtime_dir = service_runtime_dir();
-        let stdout_log = runtime_dir.join("service.out.log");
-        let stderr_log = runtime_dir.join("service.err.log");
-        Ok(format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>top.backrunner.procwatch</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{}</string>
-    <string>daemon</string>
-    <string>run</string>
-    <string>{}</string>
-  </array>
-  <key>WorkingDirectory</key><string>{}</string>
-  <key>StandardOutPath</key><string>{}</string>
-  <key>StandardErrorPath</key><string>{}</string>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-</dict>
-</plist>
-"#,
-            plist_escape(exe),
-            plist_escape(config),
-            plist_escape(&runtime_dir),
-            plist_escape(&stdout_log),
-            plist_escape(&stderr_log),
-        ))
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let runtime_dir = service_runtime_dir();
-        Ok(format!(
-            "[Unit]\nDescription=Procwatch process supervisor\n\n[Service]\nWorkingDirectory={}\nEnvironment={}\nExecStart={} daemon run {}\nRestart=always\n\n[Install]\nWantedBy=default.target\n",
-            systemd_quote(&runtime_dir),
-            systemd_environment("PROCWATCH_HOME", &procwatch_home()),
-            systemd_quote(exe),
-            systemd_quote(config)
-        ))
-    }
-
-    #[cfg(windows)]
-    {
-        Ok(serde_json::to_string_pretty(&serde_json::json!({
-            "backend": "windows-service",
-            "service_name": WINDOWS_SERVICE_NAME,
-            "exe": exe,
-            "config": config,
-            "command": [
-                exe.display().to_string(),
-                "daemon",
-                "service-run",
-                config.display().to_string()
-            ]
-        }))?)
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn plist_escape(path: &std::path::Path) -> String {
-    path.display()
-        .to_string()
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-#[cfg(target_os = "linux")]
-fn systemd_quote(path: &std::path::Path) -> String {
-    let value = path
-        .display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    format!("\"{value}\"")
-}
-
-#[cfg(target_os = "linux")]
-fn systemd_environment(name: &str, value: &std::path::Path) -> String {
-    let quoted = value
-        .display()
-        .to_string()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    format!("\"{name}={quoted}\"")
-}
-
 async fn service_start_command(path: &std::path::Path) -> Result<String> {
     #[cfg(target_os = "macos")]
     {
@@ -3137,8 +3150,9 @@ async fn windows_create_or_update_service(
     config: &std::path::Path,
 ) -> Result<()> {
     let bin_path = format!(
-        "\"{}\" daemon service-run \"{}\"",
+        "\"{}\" --service-env \"{}\" daemon service-run \"{}\"",
         exe.display(),
+        service_environment::path()?.display(),
         config.display()
     );
     let create = command_capture(
@@ -3284,79 +3298,7 @@ async fn run_status(program: &str, args: &[&str]) -> Result<()> {
 }
 
 async fn watch(target: Option<PathBuf>, interval_ms: u64, json: bool) -> Result<()> {
-    let apps = resolve_apps(target).await?;
-    let configured_apps: Vec<_> = apps
-        .iter()
-        .filter(|app| app.watch.enabled)
-        .cloned()
-        .collect();
-    let apps = if configured_apps.is_empty() {
-        apps
-    } else {
-        configured_apps
-    };
-    for app in &apps {
-        validate_app(app)?;
-        start_app_supervised(app).await?;
-    }
-    if json {
-        print_json(serde_json::json!({ "watching": apps }))?;
-    } else {
-        for app in &apps {
-            println!("Watching {}", app.name);
-        }
-    }
-
-    let mut snapshots = Vec::new();
-    for app in &apps {
-        snapshots.push(WatchedApp {
-            app: app.clone(),
-            snapshot: snapshot_app(app)?,
-            pending: None,
-        });
-    }
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(interval_ms.max(100))).await;
-        let now = std::time::Instant::now();
-        for watched in &mut snapshots {
-            let next = snapshot_app(&watched.app)?;
-            if let Some((pending_snapshot, changed_at)) = &watched.pending {
-                if &next != pending_snapshot {
-                    watched.pending = Some((next, now));
-                    continue;
-                }
-                if now.duration_since(*changed_at)
-                    < std::time::Duration::from_millis(watched.app.watch.debounce_ms.max(100))
-                {
-                    continue;
-                }
-
-                watched.snapshot = pending_snapshot.clone();
-                watched.pending = None;
-                if watched.app.watch.reload {
-                    let reloaded = reload_app_supervised(&watched.app).await?;
-                    if json {
-                        print_json(serde_json::json!({ "reloaded": reloaded }))?;
-                    } else {
-                        println!("Reloaded {} after file change", watched.app.name);
-                    }
-                } else {
-                    let restarted = restart_app_supervised(&watched.app).await?;
-                    if json {
-                        print_json(serde_json::json!({ "restarted": restarted }))?;
-                    } else {
-                        println!("Restarted {} after file change", watched.app.name);
-                    }
-                }
-                continue;
-            }
-
-            if watched.snapshot != next {
-                watched.pending = Some((next, now));
-            }
-        }
-    }
+    watch_command::run(resolve_apps(target).await?, interval_ms, json).await
 }
 
 fn resolve_config(path: Option<PathBuf>) -> Result<PathBuf> {
@@ -3368,6 +3310,7 @@ fn resolve_config(path: Option<PathBuf>) -> Result<PathBuf> {
             return find_config(&path)
                 .with_context(|| format!("no ecosystem config found in {}", path.display()));
         }
+        anyhow::bail!("config not found: {}", path.display());
     }
 
     find_config(&std::env::current_dir()?).context("no ecosystem config found in current directory")
@@ -3418,6 +3361,14 @@ async fn resolve_apps(target: Option<PathBuf>) -> Result<Vec<procwatch_core::Res
 async fn resolve_apps_or_desired(
     target: Option<PathBuf>,
 ) -> Result<Vec<procwatch_core::ResolvedAppSpec>> {
+    if let Some(selector) = target
+        .as_ref()
+        .filter(|target| target.components().count() == 1 && target.extension().is_none())
+    {
+        if let Ok(apps) = resolve_desired_apps(selector).await {
+            return Ok(apps);
+        }
+    }
     if let Some(target) = target.as_ref().filter(|target| !target.exists()) {
         return resolve_desired_apps(target).await;
     }
@@ -3448,6 +3399,12 @@ async fn resolve_desired_apps(selector: &std::path::Path) -> Result<Vec<Resolved
 }
 
 fn looks_like_config(path: &std::path::Path) -> bool {
+    if matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("json" | "yaml" | "yml" | "toml")
+    ) {
+        return true;
+    }
     path.file_name()
         .and_then(|value| value.to_str())
         .map(|name| name.starts_with("ecosystem.config."))
@@ -3496,7 +3453,12 @@ async fn ipc_hint_exists() -> bool {
 
 fn print_ipc_response(response: IpcResponse, json: bool) -> Result<()> {
     if json {
-        print_json(serde_json::to_value(response)?)?;
+        print_json(serde_json::to_value(&response)?)?;
+        if !response.ok {
+            anyhow::bail!(response
+                .error
+                .unwrap_or_else(|| "daemon request failed".to_string()));
+        }
     } else if response.ok {
         println!("{}", serde_json::to_string_pretty(&response.payload)?);
     } else {
@@ -3510,23 +3472,17 @@ fn print_ipc_response(response: IpcResponse, json: bool) -> Result<()> {
 async fn print_new_log_bytes(
     process: &ManagedProcess,
     stream: &str,
-    path: &PathBuf,
-    offsets: &mut std::collections::BTreeMap<PathBuf, LogFollowState>,
+    path: &std::path::Path,
+    offsets: &mut std::collections::BTreeMap<PathBuf, LogFollower>,
 ) -> Result<()> {
-    if !path.exists() {
-        return Ok(());
+    for line in offsets
+        .entry(path.to_path_buf())
+        .or_default()
+        .read_lines(path)
+        .await?
+    {
+        println!("{}", decorate_log_line(process, stream, &line));
     }
-    let bytes = tokio::fs::read(path).await?;
-    let previous = follow_start_offset(offsets.get(path), &bytes);
-    if bytes.len() <= previous {
-        offsets.insert(path.clone(), LogFollowState::from_bytes(&bytes));
-        return Ok(());
-    }
-    let text = String::from_utf8_lossy(&bytes[previous..]);
-    for line in text.lines() {
-        println!("{}", decorate_log_line(process, stream, line));
-    }
-    offsets.insert(path.clone(), LogFollowState::from_bytes(&bytes));
     Ok(())
 }
 
@@ -3548,252 +3504,9 @@ fn log_timestamp() -> String {
     format!("{}.{:03}Z", now.as_secs(), now.subsec_millis())
 }
 
-#[derive(Debug, Clone)]
-struct LogFollowState {
-    offset: usize,
-    prefix: Vec<u8>,
-}
-
-impl LogFollowState {
-    fn from_bytes(bytes: &[u8]) -> Self {
-        Self {
-            offset: bytes.len(),
-            prefix: log_prefix(bytes),
-        }
-    }
-}
-
-async fn log_follow_state(path: &PathBuf) -> LogFollowState {
-    let bytes = tokio::fs::read(path).await.unwrap_or_default();
-    LogFollowState::from_bytes(&bytes)
-}
-
-fn follow_start_offset(previous: Option<&LogFollowState>, bytes: &[u8]) -> usize {
-    let Some(previous) = previous else {
-        return 0;
-    };
-    if bytes.len() < previous.offset || !bytes.starts_with(&previous.prefix) {
-        return 0;
-    }
-    previous.offset
-}
-
-fn log_prefix(bytes: &[u8]) -> Vec<u8> {
-    bytes.iter().take(64).copied().collect()
-}
-
-struct WatchedApp {
-    app: ResolvedAppSpec,
-    snapshot: std::collections::BTreeMap<PathBuf, u64>,
-    pending: Option<(std::collections::BTreeMap<PathBuf, u64>, std::time::Instant)>,
-}
-
-struct WatchMatcher {
-    include: Option<GlobSet>,
-    ignore: GlobSet,
-}
-
-fn snapshot_app(app: &ResolvedAppSpec) -> Result<std::collections::BTreeMap<PathBuf, u64>> {
-    let mut snapshot = std::collections::BTreeMap::new();
-    let matcher = watch_matcher(app)?;
-    for root in watch_roots(app) {
-        if !root.exists() {
-            continue;
-        }
-        collect_snapshot(&app.cwd, &root, &matcher, &mut snapshot)?;
-    }
-    Ok(snapshot)
-}
-
-fn collect_snapshot(
-    base: &std::path::Path,
-    path: &std::path::Path,
-    matcher: &WatchMatcher,
-    snapshot: &mut std::collections::BTreeMap<PathBuf, u64>,
-) -> Result<()> {
-    let metadata = std::fs::metadata(path)?;
-    if metadata.is_file() {
-        collect_snapshot_file(base, path, &metadata, matcher, snapshot)?;
-        return Ok(());
-    }
-    if !metadata.is_dir() {
-        return Ok(());
-    }
-
-    for entry in std::fs::read_dir(path)? {
-        let entry = entry?;
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if matches!(
-            name.as_ref(),
-            ".git" | ".procwatch" | "node_modules" | "target"
-        ) {
-            continue;
-        }
-        let metadata = entry.metadata()?;
-        if watch_ignored(base, &path, matcher) {
-            continue;
-        }
-        if metadata.is_dir() {
-            collect_snapshot(base, &path, matcher, snapshot)?;
-        } else if metadata.is_file() {
-            collect_snapshot_file(base, &path, &metadata, matcher, snapshot)?;
-        }
-    }
-    Ok(())
-}
-
-fn collect_snapshot_file(
-    base: &std::path::Path,
-    path: &std::path::Path,
-    metadata: &std::fs::Metadata,
-    matcher: &WatchMatcher,
-    snapshot: &mut std::collections::BTreeMap<PathBuf, u64>,
-) -> Result<()> {
-    if watch_ignored(base, path, matcher) || !watch_included(base, path, matcher) {
-        return Ok(());
-    }
-    let relative = path.strip_prefix(base).unwrap_or(path).to_path_buf();
-    let modified = metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    snapshot.insert(relative, modified ^ metadata.len());
-    Ok(())
-}
-
-fn watch_roots(app: &ResolvedAppSpec) -> Vec<PathBuf> {
-    if app.watch.paths.is_empty() {
-        return vec![app.cwd.clone()];
-    }
-    app.watch
-        .paths
-        .iter()
-        .map(|path| {
-            if path.is_absolute() {
-                path.clone()
-            } else {
-                app.cwd.join(path)
-            }
-        })
-        .collect()
-}
-
-fn watch_matcher(app: &ResolvedAppSpec) -> Result<WatchMatcher> {
-    let mut ignore = GlobSetBuilder::new();
-    for pattern in DEFAULT_WATCH_IGNORES
-        .iter()
-        .copied()
-        .chain(app.watch.ignore.iter().map(String::as_str))
-    {
-        add_watch_glob(&mut ignore, pattern)?;
-    }
-    let ignore = ignore.build()?;
-
-    let include = if app.watch.include.is_empty() {
-        None
-    } else {
-        let mut include = GlobSetBuilder::new();
-        for pattern in &app.watch.include {
-            add_watch_glob(&mut include, pattern)?;
-        }
-        Some(include.build()?)
-    };
-
-    Ok(WatchMatcher { include, ignore })
-}
-
-fn add_watch_glob(builder: &mut GlobSetBuilder, pattern: &str) -> Result<()> {
-    builder.add(Glob::new(pattern).with_context(|| format!("invalid watch glob: {pattern}"))?);
-    if !pattern.chars().any(|ch| matches!(ch, '*' | '?' | '[')) && !pattern.contains('/') {
-        builder.add(
-            Glob::new(&format!("**/{pattern}"))
-                .with_context(|| format!("invalid watch glob: {pattern}"))?,
-        );
-        builder.add(
-            Glob::new(&format!("**/{pattern}/**"))
-                .with_context(|| format!("invalid watch glob: {pattern}"))?,
-        );
-    }
-    Ok(())
-}
-
-fn watch_ignored(base: &std::path::Path, path: &std::path::Path, matcher: &WatchMatcher) -> bool {
-    let relative = path.strip_prefix(base).unwrap_or(path);
-    matcher.ignore.is_match(relative)
-}
-
-fn watch_included(base: &std::path::Path, path: &std::path::Path, matcher: &WatchMatcher) -> bool {
-    let Some(include) = &matcher.include else {
-        return true;
-    };
-    let relative = path.strip_prefix(base).unwrap_or(path);
-    include.is_match(relative)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
-    use procwatch_core::{ExecMode, Instances, LogPolicy, RestartPolicy, WatchSpec};
-
     use super::*;
-
-    #[test]
-    fn watch_snapshot_changes_for_tracked_files() {
-        let dir = temp_dir("snapshot-change");
-        std::fs::write(dir.join("server.js"), "console.log(1);\n").unwrap();
-        let mut app = test_app(&dir);
-        app.watch.paths = vec![PathBuf::from(".")];
-
-        let first = snapshot_app(&app).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        std::fs::write(dir.join("server.js"), "console.log(2);\n").unwrap();
-        let second = snapshot_app(&app).unwrap();
-
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn watch_snapshot_ignores_configured_paths() {
-        let dir = temp_dir("snapshot-ignore");
-        std::fs::create_dir_all(dir.join("tmp")).unwrap();
-        std::fs::write(dir.join("tmp").join("ignored.js"), "console.log(1);\n").unwrap();
-        let mut app = test_app(&dir);
-        app.watch.ignore = vec!["tmp".to_string()];
-
-        let first = snapshot_app(&app).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        std::fs::write(dir.join("tmp").join("ignored.js"), "console.log(2);\n").unwrap();
-        let second = snapshot_app(&app).unwrap();
-
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn log_follow_continues_from_previous_offset_for_append() {
-        let previous = LogFollowState::from_bytes(b"prefix\n");
-        assert_eq!(follow_start_offset(Some(&previous), b"prefix\nnext\n"), 7);
-    }
-
-    #[test]
-    fn log_follow_restarts_after_truncation() {
-        let previous = LogFollowState::from_bytes(b"prefix\nlonger\n");
-        assert_eq!(follow_start_offset(Some(&previous), b"new\n"), 0);
-    }
-
-    #[test]
-    fn log_follow_restarts_after_rotation_replacement() {
-        let previous = LogFollowState::from_bytes(b"old-prefix\n");
-        assert_eq!(
-            follow_start_offset(Some(&previous), b"new-prefix\nwith enough bytes\n"),
-            0
-        );
-    }
 
     #[test]
     fn process_selector_matches_name_or_pid() {
@@ -3814,42 +3527,5 @@ mod tests {
         assert!(tui_name_matches_filter("PaymentsApi", "API"));
         assert!(tui_name_matches_filter("PaymentsApi", ""));
         assert!(!tui_name_matches_filter("PaymentsApi", "worker"));
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("procwatch-{name}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn test_app(cwd: &std::path::Path) -> ResolvedAppSpec {
-        ResolvedAppSpec {
-            name: "watch-test".to_string(),
-            script: Some(PathBuf::from("server.js")),
-            command: None,
-            cwd: cwd.to_path_buf(),
-            args: Vec::new(),
-            node_args: Vec::new(),
-            interpreter: "node".to_string(),
-            interpreter_args: Vec::new(),
-            package_manager: None,
-            package_script: None,
-            env: BTreeMap::new(),
-            exec_mode: ExecMode::Fork,
-            instances: Instances::Count(1),
-            watch: WatchSpec {
-                enabled: true,
-                ..WatchSpec::default()
-            },
-            restart: RestartPolicy::default(),
-            max_memory_restart: None,
-            cron_restart: None,
-            log: LogPolicy::default(),
-        }
     }
 }

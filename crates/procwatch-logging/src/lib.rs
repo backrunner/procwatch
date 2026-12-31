@@ -124,19 +124,6 @@ fn sanitize_name(value: &str) -> String {
         .collect()
 }
 
-pub async fn tail_file(path: &PathBuf, lines: usize) -> std::io::Result<Vec<String>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let raw = fs::read_to_string(path).await?;
-    let mut values: Vec<String> = raw.lines().map(ToOwned::to_owned).collect();
-    if values.len() > lines {
-        values = values.split_off(values.len() - lines);
-    }
-    Ok(values)
-}
-
 pub async fn rotate_if_needed(path: &PathBuf, max_size: u64, retain: usize) -> std::io::Result<()> {
     if max_size == 0 || retain == 0 || !path.exists() {
         return Ok(());
@@ -189,6 +176,29 @@ mod tests {
     #[test]
     fn sanitizes_names() {
         assert_eq!(sanitize_name("api/web"), "api_web");
+    }
+
+    #[tokio::test]
+    async fn merged_streams_share_rotation_without_losing_bytes() {
+        let dir = temp_dir("merged-runtime-rotate");
+        let path = dir.join("out.log");
+        let reader = merge_readers(
+            ChunkReader::new(vec![b"111111".as_slice(), b"222222".as_slice()]),
+            ChunkReader::new(vec![b"aaaaaa".as_slice(), b"bbbbbb".as_slice()]),
+        );
+        spawn_rotating_log_writer(reader, path.clone(), Some(10), 5)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut all = std::fs::read(&path).unwrap();
+        for index in 1..=3 {
+            all.extend(std::fs::read(rotated_path(&path, index)).unwrap());
+        }
+        all.sort_unstable();
+        let mut expected = b"111111222222aaaaaabbbbbb".to_vec();
+        expected.sort_unstable();
+        assert_eq!(all, expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -303,3 +313,8 @@ mod tests {
         }
     }
 }
+mod merged;
+pub use merged::merge_readers;
+
+mod reader;
+pub use reader::{tail_file, LogFollower};

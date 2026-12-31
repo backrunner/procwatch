@@ -24,7 +24,7 @@ impl Default for Instances {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestartPolicy {
     #[serde(default = "default_autorestart")]
     pub autorestart: bool,
@@ -33,11 +33,32 @@ pub struct RestartPolicy {
     pub unstable_startup_window_ms: Option<u64>,
 }
 
+impl Default for RestartPolicy {
+    fn default() -> Self {
+        Self {
+            autorestart: true,
+            max_restarts: None,
+            restart_delay_ms: None,
+            unstable_startup_window_ms: None,
+        }
+    }
+}
+
 fn default_autorestart() -> bool {
     true
 }
 
+/// Unresolved app overrides preserve omission separately from explicit defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LogPolicyInput {
+    pub out_file: Option<PathBuf>,
+    pub err_file: Option<PathBuf>,
+    pub merge: Option<bool>,
+    pub max_size_bytes: Option<u64>,
+    pub retain: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogPolicy {
     pub out_file: Option<PathBuf>,
     pub err_file: Option<PathBuf>,
@@ -45,6 +66,18 @@ pub struct LogPolicy {
     pub max_size_bytes: Option<u64>,
     #[serde(default = "default_log_retain")]
     pub retain: usize,
+}
+
+impl Default for LogPolicy {
+    fn default() -> Self {
+        Self {
+            out_file: None,
+            err_file: None,
+            merge: None,
+            max_size_bytes: None,
+            retain: default_log_retain(),
+        }
+    }
 }
 
 fn default_log_retain() -> usize {
@@ -195,7 +228,7 @@ pub struct AppSpec {
     pub max_memory_restart: Option<String>,
     pub cron_restart: Option<String>,
     #[serde(default)]
-    pub log: LogPolicy,
+    pub log: LogPolicyInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -237,6 +270,22 @@ pub struct ResolvedAppSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn omitted_policies_have_the_same_defaults_as_empty_objects() {
+        let omitted: AppSpec = serde_json::from_value(serde_json::json!({
+            "name": "api", "script": "server.js"
+        }))
+        .unwrap();
+        let explicit: AppSpec = serde_json::from_value(serde_json::json!({
+            "name": "api", "script": "server.js", "restart": {}, "log": {}
+        }))
+        .unwrap();
+        assert_eq!(omitted.restart, explicit.restart);
+        assert_eq!(omitted.log, explicit.log);
+        assert!(omitted.restart.autorestart);
+        assert_eq!(omitted.log.retain, None);
+    }
 
     #[test]
     fn deserializes_boolean_watch_spec() {

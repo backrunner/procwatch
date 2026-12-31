@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cargo build -p procwatch-cli
+cargo build --locked -p procwatch-cli
 
 PROCWATCH_BIN="${PROCWATCH_BIN:-target/debug/procwatch}"
+tmp_home="$(mktemp -d "${PROCWATCH_TEST_TMPDIR:-/tmp}/procwatch-smoke.XXXXXX")"
+watch_pid=""
+foreground_wait_pid=""
+trap 'if [ -n "${watch_pid:-}" ]; then kill "$watch_pid" >/dev/null 2>&1 || true; fi; if [ -n "${foreground_wait_pid:-}" ]; then kill "$foreground_wait_pid" >/dev/null 2>&1 || true; fi; PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" daemon stop >/dev/null 2>&1 || true; PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" stop all >/dev/null 2>&1 || true; rm -rf "$tmp_home"' EXIT
+export PROCWATCH_HOME="$tmp_home"
+
 "$PROCWATCH_BIN" --version
 "$PROCWATCH_BIN" tui --help
 "$PROCWATCH_BIN" doctor
@@ -21,10 +27,7 @@ PROCWATCH_BIN="${PROCWATCH_BIN:-target/debug/procwatch}"
 "$PROCWATCH_BIN" validate fixtures/node-apps/foreground-multi/ecosystem.config.json
 "$PROCWATCH_BIN" service status
 
-tmp_home="$(mktemp -d /tmp/procwatch-smoke.XXXXXX)"
-watch_pid=""
-foreground_wait_pid=""
-trap 'if [ -n "${watch_pid:-}" ]; then kill "$watch_pid" >/dev/null 2>&1 || true; fi; if [ -n "${foreground_wait_pid:-}" ]; then kill "$foreground_wait_pid" >/dev/null 2>&1 || true; fi; PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" daemon stop >/dev/null 2>&1 || true; PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" stop all >/dev/null 2>&1 || true; rm -rf "$tmp_home"' EXIT
+
 
 PROCWATCH_HOME="$tmp_home" "$PROCWATCH_BIN" start examples/basic/ecosystem.config.json
 sleep 1

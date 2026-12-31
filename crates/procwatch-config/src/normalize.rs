@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use procwatch_core::{
-    AppSpec, LogPolicy, ProcwatchConfig, ProcwatchDaemonSpec, ProcwatchError, ProcwatchResult,
-    ProcwatchSettings, ResolvedAppSpec, ResolvedConfig,
+    AppSpec, LogPolicy, LogPolicyInput, ProcwatchConfig, ProcwatchDaemonSpec, ProcwatchError,
+    ProcwatchResult, ProcwatchSettings, ResolvedAppSpec, ResolvedConfig,
 };
 
 pub fn normalize_config(config: ProcwatchConfig, path: &Path) -> ProcwatchResult<ResolvedConfig> {
@@ -20,6 +20,16 @@ pub fn normalize_config(config: ProcwatchConfig, path: &Path) -> ProcwatchResult
         .into_iter()
         .map(|app| normalize_app(app, base, &default_log))
         .collect::<ProcwatchResult<Vec<_>>>()?;
+
+    let mut names = std::collections::HashSet::new();
+    for app in &apps {
+        if !names.insert(&app.name) {
+            return Err(ProcwatchError::Config(format!(
+                "duplicate app name: {}",
+                app.name
+            )));
+        }
+    }
 
     Ok(ResolvedConfig { procwatch, apps })
 }
@@ -94,18 +104,13 @@ fn resolve_procwatch_settings(settings: &ProcwatchSettings, base: &Path) -> Proc
     }
 }
 
-fn merge_log_policy(defaults: &LogPolicy, app: LogPolicy) -> LogPolicy {
-    let default_retain = LogPolicy::default().retain;
+fn merge_log_policy(defaults: &LogPolicy, app: LogPolicyInput) -> LogPolicy {
     LogPolicy {
         out_file: app.out_file,
         err_file: app.err_file,
         merge: app.merge.or(defaults.merge),
         max_size_bytes: app.max_size_bytes.or(defaults.max_size_bytes),
-        retain: if app.retain == default_retain {
-            defaults.retain
-        } else {
-            app.retain
-        },
+        retain: app.retain.unwrap_or(defaults.retain),
     }
 }
 
@@ -136,6 +141,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_default_and_zero_retention_override_global_policy() {
+        for (input, expected) in [
+            (serde_json::json!({}), 2),
+            (serde_json::json!({"retain": 5}), 5),
+            (serde_json::json!({"retain": 0}), 0),
+        ] {
+            let config = serde_json::from_value(serde_json::json!({
+                "procwatch": {"log_rotate": {"retain": 2}},
+                "apps": [{"name": "api", "script": "server.js", "log": input}]
+            }))
+            .unwrap();
+            let resolved = normalize_config(config, Path::new("ecosystem.json")).unwrap();
+            assert_eq!(resolved.apps[0].log.retain, expected);
+        }
+    }
+
+    #[test]
     fn requires_an_app() {
         let err = normalize_config(
             ProcwatchConfig {
@@ -146,6 +168,24 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("does not contain apps"));
+    }
+
+    #[test]
+    fn rejects_duplicate_names_before_starting_any_app() {
+        let app = AppSpec {
+            name: "api".into(),
+            script: Some("server.js".into()),
+            ..AppSpec::default()
+        };
+        let err = normalize_config(
+            ProcwatchConfig {
+                apps: vec![app.clone(), app],
+                ..ProcwatchConfig::default()
+            },
+            Path::new("ecosystem.config.json"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate app name: api"));
     }
 
     #[test]
@@ -202,10 +242,10 @@ mod tests {
             name: "api".to_string(),
             script: Some(PathBuf::from("server.js")),
             cwd: Some(PathBuf::from("services/api")),
-            log: LogPolicy {
+            log: LogPolicyInput {
                 out_file: Some(PathBuf::from("logs/out.log")),
                 err_file: Some(PathBuf::from("logs/err.log")),
-                ..LogPolicy::default()
+                ..LogPolicyInput::default()
             },
             ..AppSpec::default()
         };

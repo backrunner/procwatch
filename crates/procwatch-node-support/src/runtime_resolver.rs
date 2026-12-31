@@ -5,7 +5,8 @@ use procwatch_core::{
 };
 use procwatch_platform::{find_program, procwatch_home};
 
-use crate::{package_manager_from_package_json, read_package_json};
+use crate::assets;
+use crate::{package_manager_from_workspace, read_package_json};
 
 pub fn resolve_runtime_command(app: &ResolvedAppSpec) -> ProcwatchResult<RuntimeCommand> {
     if app.exec_mode == ExecMode::Cluster {
@@ -29,7 +30,7 @@ fn resolve_cluster(app: &ResolvedAppSpec) -> ProcwatchResult<RuntimeCommand> {
     let worker = resolve_worker_plan(app)?;
     let spec = serde_json::json!({
         "name": app.name,
-        "instances": resolve_instances(&app.instances),
+        "instances": resolve_instances(&app.instances)?,
         "controlPath": cluster_control_path(&app.name),
         "worker": worker,
     });
@@ -49,19 +50,18 @@ fn resolve_worker_plan(app: &ResolvedAppSpec) -> ProcwatchResult<serde_json::Val
     let script = app.script.as_ref().ok_or_else(|| {
         ProcwatchError::Runtime(format!("cluster app {} requires script", app.name))
     })?;
+    let command = resolve_script(app)?;
     let script_path = absolutize(&app.cwd, script);
-    if !script_path.exists() {
-        return Err(ProcwatchError::Runtime(format!(
-            "script not found for {}: {}",
-            app.name,
-            script_path.display()
-        )));
-    }
+    let interpreter = if is_node_program(&app.interpreter) {
+        "node".to_string()
+    } else {
+        command.program.to_string_lossy().to_string()
+    };
     Ok(serde_json::json!({
         "script": script_path,
         "args": app.args,
         "nodeArgs": app.node_args,
-        "interpreter": app.interpreter,
+        "interpreter": interpreter,
         "interpreterArgs": app.interpreter_args,
         "cwd": app.cwd,
         "env": app.env,
@@ -69,34 +69,7 @@ fn resolve_worker_plan(app: &ResolvedAppSpec) -> ProcwatchResult<serde_json::Val
 }
 
 fn cluster_shim_path() -> ProcwatchResult<PathBuf> {
-    if let Some(path) = std::env::var_os("PROCWATCH_CLUSTER_SHIM").map(PathBuf::from) {
-        if path.exists() {
-            return Ok(path);
-        }
-        return Err(ProcwatchError::Runtime(format!(
-            "PROCWATCH_CLUSTER_SHIM points to missing file: {}",
-            path.display()
-        )));
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace = manifest_dir
-        .parent()
-        .and_then(|path| path.parent())
-        .ok_or_else(|| ProcwatchError::Runtime("cannot resolve workspace root".to_string()))?;
-    let shim = workspace
-        .join("packages")
-        .join("cluster-shim")
-        .join("dist")
-        .join("index.js");
-    if shim.exists() {
-        Ok(shim)
-    } else {
-        Err(ProcwatchError::Runtime(format!(
-            "cluster shim not found at {}",
-            shim.display()
-        )))
-    }
+    assets::cluster_shim_path().map_err(|error| ProcwatchError::Runtime(error.message()))
 }
 
 pub fn cluster_control_path(name: &str) -> PathBuf {
@@ -118,12 +91,17 @@ fn sanitize_control_name(value: &str) -> String {
         .collect()
 }
 
-pub fn resolve_instances(instances: &Instances) -> usize {
+pub fn resolve_instances(instances: &Instances) -> ProcwatchResult<usize> {
     match instances {
-        Instances::Count(value) => (*value).max(1) as usize,
-        Instances::Max(_) => std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1),
+        Instances::Count(value) => Ok((*value).max(1) as usize),
+        Instances::Max(value) if value.trim().eq_ignore_ascii_case("max") => {
+            std::thread::available_parallelism()
+                .map(usize::from)
+                .map_err(ProcwatchError::Io)
+        }
+        Instances::Max(value) => Err(ProcwatchError::Runtime(format!(
+            "unsupported instances value: {value}; use a positive integer or \"max\""
+        ))),
     }
 }
 
@@ -151,7 +129,7 @@ fn resolve_script(app: &ResolvedAppSpec) -> ProcwatchResult<RuntimeCommand> {
     let has_loader = !app.node_args.is_empty() || !app.interpreter_args.is_empty();
     let interpreter = app.interpreter.as_str();
 
-    if is_ts && interpreter == "node" && !has_loader {
+    if is_ts && is_node_program(interpreter) && !has_loader {
         return Err(ProcwatchError::Runtime(format!(
             "TypeScript app {} requires node_args, interpreter_args, or a TS runner such as tsx",
             app.name
@@ -192,7 +170,7 @@ fn resolve_package_script(app: &ResolvedAppSpec) -> ProcwatchResult<RuntimeComma
     let manager = app
         .package_manager
         .clone()
-        .or_else(|| package_manager_from_package_json(package.as_ref()))
+        .or(package_manager_from_workspace(&app.cwd, package.as_ref())?)
         .unwrap_or_else(|| "npm".to_string());
     let manager = normalize_package_manager(&manager)?;
     let program = resolve_program(&manager, Some(&app.cwd))?;
@@ -202,7 +180,9 @@ fn resolve_package_script(app: &ResolvedAppSpec) -> ProcwatchResult<RuntimeComma
         _ => vec!["run".to_string(), script_name.to_string()],
     };
     if !app.args.is_empty() {
-        args.push("--".to_string());
+        if manager == "npm" {
+            args.push("--".to_string());
+        }
         args.extend(app.args.clone());
     }
 
@@ -382,10 +362,13 @@ fn node_package_exists(cwd: &Path, package_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use procwatch_core::{ExecMode, Instances, LogPolicy, RestartPolicy, WatchSpec};
 
     use super::*;
+
+    static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn rejects_ts_without_loader() {
@@ -420,9 +403,9 @@ mod tests {
     fn resolves_package_manager_script_arguments() {
         for (manager, expected_args) in [
             ("npm", vec!["run", "start", "--", "--port", "3000"]),
-            ("pnpm", vec!["run", "start", "--", "--port", "3000"]),
-            ("bun", vec!["run", "start", "--", "--port", "3000"]),
-            ("yarn", vec!["start", "--", "--port", "3000"]),
+            ("pnpm", vec!["run", "start", "--port", "3000"]),
+            ("bun", vec!["run", "start", "--port", "3000"]),
+            ("yarn", vec!["start", "--port", "3000"]),
         ] {
             let cwd = fixture_package(manager, None);
             let app = test_package_app(&cwd, Some(manager.to_string()));
@@ -452,6 +435,41 @@ mod tests {
         assert_eq!(command.program, cwd.join("node_modules/.bin").join("pnpm"));
         assert_eq!(command.args[0], "run");
         let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn detects_package_manager_from_monorepo_root_package_json() {
+        let root = fixture_dir("workspace-package-manager");
+        let cwd = root.join("packages").join("api");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            serde_json::json!({
+                "packageManager": "pnpm@10.0.0"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join("package.json"),
+            serde_json::json!({
+                "scripts": {
+                    "start": "node server.js"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let bin = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("pnpm"), "").unwrap();
+        let app = test_package_app(&cwd, None);
+
+        let command = resolve_runtime_command(&app)
+            .expect("root packageManager should select package manager");
+
+        assert_eq!(command.program, bin.join("pnpm"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -488,6 +506,25 @@ mod tests {
 
         validate_runtime(&app).expect("hoisted loader should resolve");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cluster_validates_typescript_runner_before_spawning_workers() {
+        let cwd = fixture_script("cluster-missing-loader");
+        let mut app = test_script_app(&cwd, Vec::new());
+        app.exec_mode = ExecMode::Cluster;
+        assert!(resolve_runtime_command(&app)
+            .unwrap_err()
+            .to_string()
+            .contains("TypeScript"));
+        let _ = std::fs::remove_dir_all(cwd);
+    }
+
+    #[test]
+    fn rejects_unknown_instances_string() {
+        let error = resolve_instances(&Instances::Max("banana".to_string())).unwrap_err();
+
+        assert!(error.to_string().contains("unsupported instances value"));
     }
 
     #[test]
@@ -582,8 +619,9 @@ mod tests {
     }
 
     fn fixture_dir(name: &str) -> PathBuf {
+        let sequence = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let cwd = std::env::temp_dir().join(format!(
-            "procwatch-{name}-{}-{}",
+            "procwatch-{name}-{}-{sequence}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -21,10 +21,11 @@ const worker = spec.worker;
 let targetInstances = spec.instances === "max" ? os.availableParallelism() : Math.max(1, Number(spec.instances || 1));
 let shuttingDown = false;
 let controlServer;
+let controlQueue = Promise.resolve();
 const controlToken = spec.controlToken || randomBytes(32).toString("hex");
 
 function workerEnv(index) {
-  return { ...(worker.env || {}), ...process.env, PROCWATCH_WORKER_ID: String(index) };
+  return { ...process.env, ...(worker.env || {}), PROCWATCH_WORKER_ID: String(index) };
 }
 
 function delay(ms) {
@@ -51,7 +52,7 @@ function startControlServer(handler) {
       buffer = lines.pop() || "";
       for (const line of lines) {
         if (!line.trim()) continue;
-        handleControlLine(handler, line, socket);
+        controlQueue = controlQueue.then(() => handleControlLine(handler, line, socket));
       }
     });
   });
@@ -130,7 +131,7 @@ if ((worker.interpreter || "node") === "node") {
       return new Promise((resolve) => {
         const done = () => resolve();
         item.once("listening", done);
-        item.once("online", done);
+        item.once("message", (message) => { if (message === "ready") done(); });
         setTimeout(done, 1000).unref();
       });
     }
@@ -179,10 +180,10 @@ if ((worker.interpreter || "node") === "node") {
     for (let i = 0; i < targetInstances; i += 1) forkWorker(i);
     nextIndex = targetInstances;
 
-    cluster.on("exit", (item, code) => {
+    cluster.on("exit", (item) => {
       const index = workerIndexes.get(item.id) ?? nextIndex++;
       workerIndexes.delete(item.id);
-      if (!shuttingDown && !item.exitedAfterDisconnect && code !== 0 && activeWorkers().length < targetInstances) {
+      if (!shuttingDown && !item.exitedAfterDisconnect && activeWorkers().length < targetInstances) {
         forkWorker(index);
       }
     });

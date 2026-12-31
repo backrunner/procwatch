@@ -65,11 +65,7 @@ pub fn is_process_alive(pid: u32) -> bool {
 
     #[cfg(windows)]
     {
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}")])
-            .output()
-            .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-            .unwrap_or(false)
+        process_snapshot(pid).is_some()
     }
 }
 
@@ -89,23 +85,28 @@ pub fn process_command(pid: u32) -> Option<String> {
 
     #[cfg(windows)]
     {
-        std::process::Command::new("wmic")
-            .args([
-                "process",
-                "where",
-                &format!("ProcessId={pid}"),
-                "get",
-                "CommandLine",
-                "/value",
-            ])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            .filter(|value| !value.is_empty())
+        process_snapshot(pid).and_then(|system| {
+            let args = system.process(sysinfo::Pid::from_u32(pid))?.cmd();
+            (!args.is_empty()).then(|| {
+                args.iter()
+                    .map(|arg| arg.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
     }
+}
+
+#[cfg(windows)]
+fn process_snapshot(pid: u32) -> Option<sysinfo::System> {
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[sysinfo::Pid::from_u32(pid)]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::Always),
+    );
+    system.process(sysinfo::Pid::from_u32(pid))?;
+    Some(system)
 }
 
 pub async fn terminate_process(pid: u32) -> std::io::Result<()> {
@@ -161,7 +162,7 @@ pub async fn terminate_process_tree(pid: u32) -> std::io::Result<()> {
     {
         let group = format!("-{pid}");
         let status = tokio::process::Command::new("kill")
-            .args(["-TERM", &group])
+            .args(["-TERM", "--", &group])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -184,7 +185,7 @@ pub async fn force_kill_process_tree(pid: u32) -> std::io::Result<()> {
     {
         let group = format!("-{pid}");
         let status = tokio::process::Command::new("kill")
-            .args(["-9", &group])
+            .args(["-9", "--", &group])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()

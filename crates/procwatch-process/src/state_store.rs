@@ -178,7 +178,7 @@ fn persist_desired_app(
     Ok(())
 }
 
-fn open_connection() -> ProcwatchResult<Connection> {
+pub(crate) fn open_connection() -> ProcwatchResult<Connection> {
     let dir = state_dir();
     std::fs::create_dir_all(&dir).map_err(ProcwatchError::Io)?;
     let mut conn = Connection::open(db_path()).map_err(db_error)?;
@@ -315,158 +315,9 @@ fn backup_legacy_file(path: &Path) {
     let _ = std::fs::rename(path, backup);
 }
 
-fn db_error(error: impl std::fmt::Display) -> ProcwatchError {
+pub(crate) fn db_error(error: impl std::fmt::Display) -> ProcwatchError {
     ProcwatchError::Process(format!("state store error: {error}"))
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::ffi::OsString;
-    use std::sync::OnceLock;
-
-    use procwatch_core::{
-        ExecMode, Instances, LogPolicy, ProcessStatus, RestartPolicy, RuntimeCommand, WatchSpec,
-    };
-
-    use super::*;
-
-    static ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-
-    fn env_lock() -> &'static tokio::sync::Mutex<()> {
-        ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-    }
-
-    struct ProcwatchHomeGuard {
-        previous: Option<OsString>,
-        home: PathBuf,
-    }
-
-    impl ProcwatchHomeGuard {
-        fn install(name: &str) -> Self {
-            let previous = std::env::var_os("PROCWATCH_HOME");
-            let home = std::env::temp_dir().join(format!(
-                "procwatch-state-store-{name}-{}-{}",
-                std::process::id(),
-                Utc::now().timestamp_nanos_opt().unwrap_or_default()
-            ));
-            std::env::set_var("PROCWATCH_HOME", &home);
-            Self { previous, home }
-        }
-    }
-
-    impl Drop for ProcwatchHomeGuard {
-        fn drop(&mut self) {
-            if let Some(previous) = &self.previous {
-                std::env::set_var("PROCWATCH_HOME", previous);
-            } else {
-                std::env::remove_var("PROCWATCH_HOME");
-            }
-            let _ = std::fs::remove_dir_all(&self.home);
-        }
-    }
-
-    #[tokio::test]
-    async fn saves_and_loads_processes() {
-        let _lock = env_lock().lock().await;
-        let _guard = ProcwatchHomeGuard::install("roundtrip");
-        let process = ManagedProcess {
-            name: "app".to_string(),
-            pid: 123,
-            status: ProcessStatus::Running,
-            cwd: PathBuf::from("/tmp/app"),
-            command: RuntimeCommand {
-                program: PathBuf::from("node"),
-                args: vec!["server.js".to_string()],
-                cwd: PathBuf::from("/tmp/app"),
-                env: BTreeMap::new(),
-            },
-            started_at: Utc::now(),
-            out_log: PathBuf::from("/tmp/app/out.log"),
-            err_log: PathBuf::from("/tmp/app/err.log"),
-            ..ManagedProcess::default()
-        };
-
-        save_processes(std::slice::from_ref(&process))
-            .await
-            .expect("state save should succeed");
-        assert_eq!(
-            load_processes().await.expect("state load should succeed"),
-            vec![process]
-        );
-        assert!(db_path().exists(), "sqlite database should be created");
-    }
-
-    #[tokio::test]
-    async fn migrates_legacy_json_state() {
-        let _lock = env_lock().lock().await;
-        let _guard = ProcwatchHomeGuard::install("legacy-migration");
-        std::fs::create_dir_all(state_dir()).unwrap();
-        let process = ManagedProcess {
-            name: "legacy".to_string(),
-            pid: 321,
-            status: ProcessStatus::Running,
-            cwd: PathBuf::from("/tmp/legacy"),
-            command: RuntimeCommand {
-                program: PathBuf::from("node"),
-                args: vec!["server.js".to_string()],
-                cwd: PathBuf::from("/tmp/legacy"),
-                env: BTreeMap::new(),
-            },
-            started_at: Utc::now(),
-            out_log: PathBuf::from("/tmp/legacy/out.log"),
-            err_log: PathBuf::from("/tmp/legacy/err.log"),
-            ..ManagedProcess::default()
-        };
-        std::fs::write(
-            legacy_process_path(),
-            serde_json::to_string_pretty(&vec![process.clone()]).unwrap(),
-        )
-        .unwrap();
-
-        assert_eq!(
-            load_processes()
-                .await
-                .expect("legacy migration should work"),
-            vec![process]
-        );
-        assert!(db_path().exists(), "sqlite database should be created");
-    }
-
-    #[tokio::test]
-    async fn saves_and_loads_desired_apps() {
-        let _lock = env_lock().lock().await;
-        let _guard = ProcwatchHomeGuard::install("desired-apps");
-        let app = ResolvedAppSpec {
-            name: "api".to_string(),
-            script: Some(PathBuf::from("server.js")),
-            command: None,
-            cwd: PathBuf::from("/tmp/api"),
-            args: vec!["--port".to_string(), "3000".to_string()],
-            node_args: vec![],
-            interpreter: "node".to_string(),
-            interpreter_args: vec![],
-            package_manager: None,
-            package_script: None,
-            env: BTreeMap::from([("NODE_ENV".to_string(), "test".to_string())]),
-            exec_mode: ExecMode::Fork,
-            instances: Instances::Count(1),
-            watch: WatchSpec::default(),
-            restart: RestartPolicy::default(),
-            max_memory_restart: None,
-            cron_restart: None,
-            log: LogPolicy::default(),
-        };
-
-        save_desired_apps(std::slice::from_ref(&app))
-            .await
-            .expect("desired app save should succeed");
-
-        assert_eq!(
-            load_desired_apps()
-                .await
-                .expect("desired app load should succeed"),
-            vec![app]
-        );
-    }
-}
+mod tests;

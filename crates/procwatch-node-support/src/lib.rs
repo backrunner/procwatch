@@ -1,3 +1,5 @@
+mod assets;
+
 pub mod config_loader;
 pub mod package_manager;
 pub mod runtime_resolver;
