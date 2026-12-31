@@ -89,14 +89,7 @@ pub(super) async fn run(
         return print_ipc_response(response, json);
     }
     let mut states = watchers(&apps)?;
-    let mut started = Vec::new();
-    for app in &apps {
-        if let Err(error) = start_app_supervised(app).await {
-            let _ = stop_apps(&started).await;
-            return Err(error.into());
-        }
-        started.push(app.clone());
-    }
+    start_batch(&apps).await?;
     if json {
         print_json(serde_json::json!({"watching": apps}))?;
     } else {
@@ -127,8 +120,32 @@ pub(super) async fn run(
         }
         Ok::<_, anyhow::Error>(())
     }.await;
-    let cleanup = stop_apps(&started).await;
+    let cleanup = stop_apps(&apps).await;
     result?;
     cleanup?;
     Ok(())
+}
+
+// Return only the apps this batch launched, so a failed start can roll back
+// without stopping pre-existing detached processes.
+pub(super) async fn start_batch(apps: &[ResolvedAppSpec]) -> Result<Vec<ResolvedAppSpec>> {
+    let existing = list_apps().await?;
+    let mut started = Vec::new();
+    for app in apps {
+        match start_app_supervised(app).await {
+            Ok(process) => {
+                if !existing
+                    .iter()
+                    .any(|p| p.name == process.name && p.pid == process.pid)
+                {
+                    started.push(app.clone());
+                }
+            }
+            Err(error) => {
+                let _ = stop_apps(&started).await;
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(started)
 }

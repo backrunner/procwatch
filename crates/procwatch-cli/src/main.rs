@@ -1,3 +1,11 @@
+mod daemon_command;
+use daemon_command::{daemon, daemon_pid};
+mod management;
+mod output;
+mod tui;
+use management::{list, prune, scale, stop, Action};
+mod args;
+use args::{Cli, Commands, DaemonCommand, ServiceCommand};
 mod service_definition;
 mod service_environment;
 mod watch_command;
@@ -5,12 +13,7 @@ use service_definition::service_file_content;
 use std::{io, path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use clap::Parser;
 use procwatch_config::{find_config, load_config};
 use procwatch_core::{
     AppSpec, ExecMode, Instances, ManagedProcess, ProcessStatus, ProcwatchConfig, ResolvedAppSpec,
@@ -24,13 +27,6 @@ use procwatch_process::{
     reload_app_supervised, restart_app, restart_app_supervised, restart_backoff_remaining_now,
     run_app_foreground_until_shutdown, save_desired_apps, scale_app, scale_app_supervised,
     start_app, start_app_supervised, stop_all, stop_app, validate_restart_policy,
-};
-use ratatui::{
-    backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap},
-    Frame, Terminal,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -47,85 +43,24 @@ struct DaemonControl {
 const IPC_VERSION: u16 = 1;
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-#[derive(Debug, Parser)]
-#[command(
-    name = "procwatch",
-    version,
-    about = "Rust-first Node.js process manager"
-)]
-struct Cli {
-    #[arg(long, global = true)]
-    json: bool,
-    #[arg(long, global = true)]
-    env: Option<String>,
-    #[command(subcommand)]
-    command: Commands,
-    #[arg(long, global = true, hide = true)]
-    service_env: Option<PathBuf>,
-}
-
-#[derive(Debug, Subcommand)]
-enum Commands {
-    Init {
-        #[arg(default_value = "ecosystem.config.json")]
-        output: PathBuf,
-    },
-    Validate {
-        config: Option<PathBuf>,
-    },
-    Doctor {
-        config: Option<PathBuf>,
-    },
-    Start {
-        target: Option<PathBuf>,
-        #[arg(long)]
-        wait: bool,
-    },
-    Stop {
-        name: String,
-    },
-    Restart {
-        target: Option<PathBuf>,
-    },
-    Reload {
-        target: Option<PathBuf>,
-    },
-    Scale {
-        target: PathBuf,
-        instances: u16,
-    },
-    Status {
-        name: Option<String>,
-    },
-    Prune,
-    Service {
-        #[command(subcommand)]
-        command: ServiceCommand,
-    },
-    Daemon {
-        #[command(subcommand)]
-        command: DaemonCommand,
-    },
-    Logs {
-        name: Option<String>,
-        #[arg(short = 'n', long, default_value_t = 80)]
-        lines: usize,
-        #[arg(short, long)]
-        follow: bool,
-    },
-    Watch {
-        target: Option<PathBuf>,
-        #[arg(long, default_value_t = 1000)]
-        interval_ms: u64,
-    },
-    Tui {
-        config: Option<PathBuf>,
-    },
-    List,
-}
-
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let json = cli.json;
+    let result = run(cli);
+    if let Err(error) = &result {
+        if json {
+            if let Some(failure) = error.downcast_ref::<DaemonFailure>() {
+                print_json(serde_json::to_value(&failure.0)?)?;
+            } else {
+                print_json(serde_json::json!({ "ok": false, "error": format!("{error:#}") }))?;
+            }
+        }
+    }
+    result
+}
+
+fn run(cli: Cli) -> Result<()> {
+    cli.check_output_mode()?;
     if let Some(path) = &cli.service_env {
         service_environment::restore(path)?;
     }
@@ -146,8 +81,16 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Commands::Doctor { config } => doctor(config, cli.json).await,
         Commands::Start { target, wait } => start(target, wait, cli.json).await,
         Commands::Stop { name } => stop(name, cli.json).await,
-        Commands::Restart { target } => restart(target, cli.json).await,
-        Commands::Reload { target } => reload(target, cli.json).await,
+        Commands::Restart { target } => {
+            Action::Restart
+                .cli(resolve_apps_or_desired(target).await?, cli.json)
+                .await
+        }
+        Commands::Reload { target } => {
+            Action::Reload
+                .cli(resolve_apps_or_desired(target).await?, cli.json)
+                .await
+        }
         Commands::Scale { target, instances } => scale(target, instances, cli.json).await,
         Commands::Status { name } => status(name, cli.json).await,
         Commands::Prune => prune(cli.json).await,
@@ -162,37 +105,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
             target,
             interval_ms,
         } => watch(target, interval_ms, cli.json).await,
-        Commands::Tui { config } => tui(config).await,
+        Commands::Tui { config } => tui::run(config).await,
         Commands::List => list(cli.json).await,
     }
-}
-
-#[derive(Debug, Subcommand)]
-enum ServiceCommand {
-    Install { config: Option<PathBuf> },
-    Start,
-    Stop,
-    Uninstall,
-    Status,
-}
-
-#[derive(Debug, Subcommand)]
-enum DaemonCommand {
-    Start {
-        config: Option<PathBuf>,
-    },
-    Stop,
-    Status,
-    Ping,
-    List,
-    #[command(hide = true)]
-    Run {
-        config: PathBuf,
-    },
-    #[command(hide = true)]
-    ServiceRun {
-        config: PathBuf,
-    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -302,7 +217,19 @@ async fn init(output: PathBuf, json: bool) -> Result<()> {
   ]
 }
 "#;
-    tokio::fs::write(&output, sample).await?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&output)
+        .await
+        .with_context(|| {
+            format!(
+                "cannot create {} (init never overwrites an existing file)",
+                output.display()
+            )
+        })?;
+    file.write_all(sample.as_bytes()).await?;
+    file.flush().await?;
     if json {
         print_json(serde_json::json!({ "created": output }))?;
     } else {
@@ -358,6 +285,7 @@ async fn doctor(config: Option<PathBuf>, json: bool) -> Result<()> {
 }
 
 async fn doctor_report(config: Option<PathBuf>) -> DoctorReport {
+    let config = doctor_config_report(config).await;
     let home = procwatch_home();
     let programs = doctor_programs();
     let directories = vec![
@@ -366,7 +294,6 @@ async fn doctor_report(config: Option<PathBuf>) -> DoctorReport {
         doctor_directory_report("logs_dir", logs_dir()).await,
     ];
     let service = doctor_service_report().await;
-    let config = doctor_config_report(config).await;
 
     let mut issues = Vec::new();
     issues.extend(
@@ -427,7 +354,7 @@ fn doctor_programs() -> Vec<DoctorProgramReport> {
             };
             DoctorProgramReport {
                 name,
-                found: path.as_ref().map(|path| path.exists()).unwrap_or(false),
+                found: path.as_ref().is_some_and(|path| path.is_file()),
                 path,
             }
         })
@@ -685,25 +612,7 @@ async fn start(target: Option<PathBuf>, wait: bool, json: bool) -> Result<()> {
         return supervise_foreground_apps(apps).await;
     }
 
-    if let Some(response) = try_daemon_request(IpcRequest::StartApps { apps: apps.clone() }).await?
-    {
-        return print_ipc_response(response, json);
-    }
-
-    let mut started = Vec::new();
-    for app in apps {
-        validate_app(&app)?;
-        started.push(start_app(&app).await?);
-    }
-
-    if json {
-        print_json(serde_json::json!({ "started": started }))?;
-    } else {
-        for process in started {
-            println!("Started {} pid={}", process.name, process.pid);
-        }
-    }
-    Ok(())
+    Action::Start.cli(apps, json).await
 }
 
 async fn supervise_foreground_apps(apps: Vec<ResolvedAppSpec>) -> Result<()> {
@@ -767,128 +676,9 @@ async fn supervise_foreground_apps(apps: Vec<ResolvedAppSpec>) -> Result<()> {
     Ok(())
 }
 
-async fn stop(name: String, json: bool) -> Result<()> {
-    let name = resolve_process_selector_name(&name).await;
-    if let Some(response) = try_daemon_request(IpcRequest::Stop { name: name.clone() }).await? {
-        return print_ipc_response(response, json);
-    }
-
-    let stopped = if name == "all" {
-        let stopped = stop_all().await?;
-        if json {
-            print_json(serde_json::json!({ "stopped": stopped }))?;
-        } else if stopped.is_empty() {
-            println!("No managed processes");
-        } else {
-            for process in stopped {
-                println!("Stopped {} pid={}", process.name, process.pid);
-            }
-        }
-        return Ok(());
-    } else {
-        stop_app(&name).await?
-    };
-
-    if json {
-        print_json(serde_json::json!({ "stopped": stopped }))?;
-    } else if let Some(process) = stopped {
-        println!("Stopped {} pid={}", process.name, process.pid);
-    } else {
-        println!("No managed process named {name}");
-    }
-    Ok(())
-}
-
-async fn restart(target: Option<PathBuf>, json: bool) -> Result<()> {
-    let apps = resolve_apps_or_desired(target).await?;
-    if let Some(response) =
-        try_daemon_request(IpcRequest::RestartApps { apps: apps.clone() }).await?
-    {
-        return print_ipc_response(response, json);
-    }
-
-    let mut restarted = Vec::new();
-    for app in apps {
-        validate_app(&app)?;
-        restarted.push(restart_app(&app).await?);
-    }
-
-    if json {
-        print_json(serde_json::json!({ "restarted": restarted }))?;
-    } else {
-        for process in restarted {
-            println!("Restarted {} pid={}", process.name, process.pid);
-        }
-    }
-    Ok(())
-}
-
-async fn reload(target: Option<PathBuf>, json: bool) -> Result<()> {
-    let apps = resolve_apps_or_desired(target).await?;
-    if let Some(response) =
-        try_daemon_request(IpcRequest::ReloadApps { apps: apps.clone() }).await?
-    {
-        return print_ipc_response(response, json);
-    }
-
-    let mut reloaded = Vec::new();
-    for app in apps {
-        validate_app(&app)?;
-        reloaded.push(reload_app(&app).await?);
-    }
-
-    if json {
-        print_json(serde_json::json!({ "reloaded": reloaded }))?;
-    } else {
-        for process in reloaded {
-            println!("Reloaded {} pid={}", process.name, process.pid);
-        }
-    }
-    Ok(())
-}
-
-async fn scale(target: PathBuf, instances: u16, json: bool) -> Result<()> {
-    let mut apps = resolve_apps_or_desired(Some(target)).await?;
-    for app in &mut apps {
-        app.instances = Instances::Count(instances.max(1));
-    }
-
-    if let Some(response) = try_daemon_request(IpcRequest::ScaleApps { apps: apps.clone() }).await?
-    {
-        return print_ipc_response(response, json);
-    }
-
-    let mut scaled = Vec::new();
-    for app in apps {
-        validate_app(&app)?;
-        scaled.push(scale_app(&app).await?);
-    }
-
-    if json {
-        print_json(serde_json::json!({ "scaled": scaled, "instances": instances.max(1) }))?;
-    } else {
-        for process in scaled {
-            println!(
-                "Scaled {} to {} instance(s), supervisor pid={}",
-                process.name,
-                instances.max(1),
-                process.pid
-            );
-        }
-    }
-    Ok(())
-}
-
 async fn status(name: Option<String>, json: bool) -> Result<()> {
     let processes = current_processes().await?;
-    let selected: Vec<_> = processes
-        .into_iter()
-        .filter(|process| {
-            name.as_ref()
-                .map(|name| process_matches_selector(process, name))
-                .unwrap_or(true)
-        })
-        .collect();
+    let selected = select_processes(processes, name.as_deref());
 
     if json {
         print_json(serde_json::json!({ "processes": selected, "count": selected.len() }))?;
@@ -903,40 +693,15 @@ async fn status(name: Option<String>, json: bool) -> Result<()> {
             if index > 0 {
                 println!();
             }
-            print_process_status(process);
-        }
-    }
-    Ok(())
-}
-
-async fn prune(json: bool) -> Result<()> {
-    if let Some(response) = try_daemon_request(IpcRequest::Prune).await? {
-        return print_ipc_response(response, json);
-    }
-
-    let removed = prune_stale_processes().await?;
-    if json {
-        print_json(serde_json::json!({ "removed": removed, "count": removed.len() }))?;
-    } else if removed.is_empty() {
-        println!("No stale managed processes");
-    } else {
-        for process in removed {
-            println!("Pruned {} pid={}", process.name, process.pid);
+            output::print_process_status(process);
         }
     }
     Ok(())
 }
 
 async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> Result<()> {
-    let processes = list_apps().await?;
-    let selected: Vec<_> = processes
-        .into_iter()
-        .filter(|process| {
-            name.as_ref()
-                .map(|name| process_matches_selector(process, name))
-                .unwrap_or(true)
-        })
-        .collect();
+    let processes = current_processes().await?;
+    let selected = select_processes(processes, name.as_deref());
 
     if json {
         let mut entries = Vec::new();
@@ -944,7 +709,7 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
             entries.push(serde_json::json!({
                 "name": process.name,
                 "out": tail_file(&process.out_log, lines).await?,
-                "err": tail_file(&process.err_log, lines).await?
+                "err": if process.err_log == process.out_log {Vec::new()} else {tail_file(&process.err_log, lines).await?}
             }));
         }
         print_json(serde_json::json!({ "logs": entries }))?;
@@ -958,7 +723,12 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
 
     let mut offsets = std::collections::BTreeMap::new();
     for process in selected {
-        for (stream, path) in [("stdout", &process.out_log), ("stderr", &process.err_log)] {
+        let output = if process.err_log == process.out_log {
+            "merged"
+        } else {
+            "stdout"
+        };
+        for (stream, path) in [(output, &process.out_log), ("stderr", &process.err_log)] {
             if offsets.contains_key(path) {
                 continue;
             }
@@ -974,45 +744,17 @@ async fn logs(name: Option<String>, lines: usize, follow: bool, json: bool) -> R
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let processes = list_apps().await?;
-            for process in processes.into_iter().filter(|process| {
-                name.as_ref()
-                    .map(|name| process_matches_selector(process, name))
-                    .unwrap_or(true)
-            }) {
-                print_new_log_bytes(&process, "stdout", &process.out_log, &mut offsets).await?;
+            for process in select_processes(processes, name.as_deref()) {
+                let output = if process.err_log == process.out_log {
+                    "merged"
+                } else {
+                    "stdout"
+                };
+                print_new_log_bytes(&process, output, &process.out_log, &mut offsets).await?;
                 if process.err_log != process.out_log {
                     print_new_log_bytes(&process, "stderr", &process.err_log, &mut offsets).await?;
                 }
             }
-        }
-    }
-    Ok(())
-}
-
-async fn list(json: bool) -> Result<()> {
-    if let Some(response) = try_daemon_request(IpcRequest::List).await? {
-        return print_ipc_response(response, json);
-    }
-
-    let processes = list_apps().await?;
-    if json {
-        print_json(serde_json::json!({ "processes": processes }))?;
-    } else if processes.is_empty() {
-        println!("No managed processes");
-    } else {
-        println!(
-            "{:<24} {:<8} {:<10} {:<9} Command",
-            "Name", "PID", "Status", "Restarts"
-        );
-        for process in processes {
-            println!(
-                "{:<24} {:<8} {:<10} {:<9} {}",
-                process.name,
-                process.pid,
-                format!("{:?}", process.status).to_lowercase(),
-                process.restart_count,
-                process.command.display_command()
-            );
         }
     }
     Ok(())
@@ -1030,38 +772,38 @@ async fn current_processes() -> Result<Vec<ManagedProcess>> {
     list_apps().await.map_err(Into::into)
 }
 
-async fn resolve_process_selector_name(selector: &str) -> String {
-    if selector == "all" || selector.parse::<u32>().is_err() {
-        return selector.to_string();
+async fn resolve_process_selector_name(selector: &str) -> Result<String> {
+    if selector.parse::<u32>().is_err() {
+        return Ok(selector.to_string());
     }
-
-    let Ok(processes) = current_processes().await else {
-        return selector.to_string();
-    };
-
-    if processes.iter().any(|process| process.name == selector) {
-        return selector.to_string();
+    let processes = current_processes().await?;
+    let name = selector_name(&processes, selector);
+    if name == "all" {
+        anyhow::bail!("cannot select an app named 'all' by PID");
     }
-
-    let Ok(pid) = selector.parse::<u32>() else {
-        return selector.to_string();
-    };
-    processes
-        .into_iter()
-        .find(|process| process.pid == pid)
-        .map(|process| process.name)
-        .unwrap_or_else(|| selector.to_string())
+    Ok(name.to_string())
 }
 
-fn process_matches_selector(process: &ManagedProcess, selector: &str) -> bool {
-    if process.name == selector {
-        return true;
+fn selector_name<'a>(processes: &'a [ManagedProcess], selector: &'a str) -> &'a str {
+    let Ok(pid) = selector.parse::<u32>() else {
+        return selector;
+    };
+    if processes.iter().any(|p| p.name == selector) {
+        return selector;
     }
+    processes
+        .iter()
+        .find(|p| p.pid == pid)
+        .map(|p| p.name.as_str())
+        .unwrap_or(selector)
+}
 
-    selector
-        .parse::<u32>()
-        .map(|pid| process.pid == pid)
-        .unwrap_or(false)
+fn select_processes(mut processes: Vec<ManagedProcess>, name: Option<&str>) -> Vec<ManagedProcess> {
+    if let Some(selector) = name {
+        let name = selector_name(&processes, selector).to_owned();
+        processes.retain(|process| process.name == name);
+    }
+    processes
 }
 
 fn processes_from_payload(payload: serde_json::Value) -> Result<Vec<ManagedProcess>> {
@@ -1072,39 +814,6 @@ fn processes_from_payload(payload: serde_json::Value) -> Result<Vec<ManagedProce
     serde_json::from_value(processes).map_err(Into::into)
 }
 
-fn print_process_status(process: &ManagedProcess) {
-    println!("Name: {}", process.name);
-    println!("PID: {}", process.pid);
-    println!("Status: {}", format!("{:?}", process.status).to_lowercase());
-    println!("Restarts: {}", process.restart_count);
-    println!("CWD: {}", process.cwd.display());
-    println!("Started: {}", process.started_at);
-    println!("Command: {}", process.command.display_command());
-    println!("Stdout: {}", process.out_log.display());
-    println!("Stderr: {}", process.err_log.display());
-    if let Some(worker) = &process.worker_id {
-        println!("Worker: {worker}");
-    }
-    if let Some(uptime_ms) = process.uptime_ms {
-        println!("Uptime: {} ms", uptime_ms);
-    }
-    if let Some(memory_bytes) = process.memory_bytes {
-        println!("Memory: {} bytes", memory_bytes);
-    }
-    if let Some(cpu_percent) = process.cpu_percent {
-        println!("CPU: {:.1}%", cpu_percent);
-    }
-    if let Some(code) = process.last_exit_code {
-        println!("Last exit code: {code}");
-    }
-    if let Some(signal) = process.last_exit_signal {
-        println!("Last exit signal: {signal}");
-    }
-    if let Some(last_exit_at) = process.last_exit_at {
-        println!("Last exit at: {last_exit_at}");
-    }
-}
-
 async fn service(command: ServiceCommand, json: bool) -> Result<()> {
     match command {
         ServiceCommand::Install { config } => service_install(config, json).await,
@@ -1113,274 +822,6 @@ async fn service(command: ServiceCommand, json: bool) -> Result<()> {
         ServiceCommand::Uninstall => service_uninstall(json).await,
         ServiceCommand::Status => service_status(json).await,
     }
-}
-
-async fn daemon(command: DaemonCommand, json: bool) -> Result<()> {
-    match command {
-        DaemonCommand::Start { config } => daemon_start(config, json).await,
-        DaemonCommand::Stop => daemon_stop(json).await,
-        DaemonCommand::Status => daemon_status(json).await,
-        DaemonCommand::Ping => daemon_ipc(IpcRequest::Ping, json).await,
-        DaemonCommand::List => daemon_ipc(IpcRequest::List, json).await,
-        DaemonCommand::Run { config } => daemon_run(config).await,
-        DaemonCommand::ServiceRun { config } => daemon_service_run(config).await,
-    }
-}
-
-async fn daemon_start(config: Option<PathBuf>, json: bool) -> Result<()> {
-    let config = resolve_config(config)?;
-    let apps = load_and_validate_config(&config).await?;
-    if let Ok(response) = send_ipc(IpcRequest::Ping).await {
-        if response.ok {
-            let pid = daemon_pid().await;
-            if json {
-                print_json(serde_json::json!({ "already_running": true, "pid": pid }))?;
-            } else {
-                println!(
-                    "procwatch daemon already running{}",
-                    pid.map(|pid| format!(" pid={pid}")).unwrap_or_default()
-                );
-            }
-            return Ok(());
-        }
-    }
-
-    let exe = std::env::current_exe()?;
-    let dir = procwatch_home().join("daemon");
-    tokio::fs::create_dir_all(&dir).await?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("daemon.log"))?;
-    let err = log.try_clone()?;
-    let child = std::process::Command::new(exe)
-        .arg("daemon")
-        .arg("run")
-        .arg(&config)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::from(log))
-        .stderr(std::process::Stdio::from(err))
-        .spawn()?;
-    let pid = child.id();
-    wait_for_daemon_ready().await?;
-    if json {
-        print_json(serde_json::json!({ "pid": pid, "config": config, "apps": apps }))?;
-    } else {
-        println!("Started procwatch daemon pid={pid}");
-    }
-    Ok(())
-}
-
-async fn daemon_stop(json: bool) -> Result<()> {
-    let pid_path = procwatch_home().join("daemon").join("daemon.pid");
-    let Some(pid) = daemon_pid().await else {
-        let _ = tokio::fs::remove_file(&pid_path).await;
-        cleanup_ipc_file().await;
-        if json {
-            print_json(serde_json::json!({ "already_stopped": true }))?;
-        } else {
-            println!("procwatch daemon not started");
-        }
-        return Ok(());
-    };
-    let _ = send_ipc(IpcRequest::Shutdown).await;
-    wait_for_process_exit(pid, 30, std::time::Duration::from_millis(100)).await;
-    if procwatch_platform::is_process_alive(pid) {
-        procwatch_platform::force_kill_process(pid).await?;
-        wait_for_process_exit(pid, 10, std::time::Duration::from_millis(100)).await;
-    }
-    let _ = tokio::fs::remove_file(&pid_path).await;
-    cleanup_ipc_file().await;
-    if json {
-        print_json(serde_json::json!({ "stopped": pid }))?;
-    } else {
-        println!("Stopped procwatch daemon pid={pid}");
-    }
-    Ok(())
-}
-
-async fn daemon_status(json: bool) -> Result<()> {
-    let pid = daemon_pid().await;
-    let running = pid
-        .map(procwatch_platform::is_process_alive)
-        .unwrap_or(false);
-    let ipc = send_ipc(IpcRequest::Ping)
-        .await
-        .map(|response| response.ok)
-        .unwrap_or(false);
-    if json {
-        print_json(serde_json::json!({ "pid": pid, "running": running, "ipc": ipc }))?;
-    } else if let Some(pid) = pid {
-        println!(
-            "procwatch daemon pid={pid} {} ipc={}",
-            if running { "running" } else { "stale" },
-            if ipc { "ready" } else { "unavailable" }
-        );
-    } else {
-        println!("procwatch daemon not started");
-    }
-    Ok(())
-}
-
-async fn daemon_pid() -> Option<u32> {
-    let pid_path = procwatch_home().join("daemon").join("daemon.pid");
-    let pid = tokio::fs::read_to_string(&pid_path)
-        .await
-        .ok()
-        .and_then(|raw| raw.trim().parse::<u32>().ok())?;
-    if pid <= 1 || !procwatch_platform::is_process_alive(pid) {
-        return None;
-    }
-    let command = procwatch_platform::process_command(pid)?;
-    (command.contains("procwatch") && command.contains("daemon") && command.contains("run"))
-        .then_some(pid)
-}
-
-async fn wait_for_daemon_ready() -> Result<()> {
-    for _ in 0..50 {
-        if let Ok(response) = send_ipc(IpcRequest::Ping).await {
-            if response.ok {
-                return Ok(());
-            }
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-    anyhow::bail!("daemon did not become ready within 5 seconds")
-}
-
-async fn wait_for_process_exit(pid: u32, attempts: usize, interval: std::time::Duration) {
-    for _ in 0..attempts {
-        if !procwatch_platform::is_process_alive(pid) {
-            return;
-        }
-        tokio::time::sleep(interval).await;
-    }
-}
-
-async fn cleanup_ipc_file() {
-    #[cfg(unix)]
-    let _ = tokio::fs::remove_file(ipc_path()).await;
-}
-
-async fn daemon_ipc(request: IpcRequest, json: bool) -> Result<()> {
-    let response = send_ipc(request).await?;
-    print_ipc_response(response, json)
-}
-
-async fn daemon_run(config: PathBuf) -> Result<()> {
-    let config = std::fs::canonicalize(config)?;
-    let config_apps = load_config_apps(&config).await?;
-    let _daemon_lock = procwatch_platform::lock_daemon()
-        .context("another daemon is already running for this PROCWATCH_HOME")?;
-    let listener = bind_ipc().await?;
-    tokio::fs::write(
-        procwatch_home().join("daemon/daemon.pid"),
-        std::process::id().to_string(),
-    )
-    .await?;
-    let mut apps = load_desired_apps().await?;
-    merge_app_specs(&mut apps, config_apps);
-    let watchers = watch_command::watchers(&apps)?;
-    for app in &apps {
-        validate_app(app)?;
-    }
-    let mut started = Vec::new();
-    for app in &apps {
-        if let Err(error) = start_app_supervised(app).await {
-            let _ = watch_command::stop_apps(&started).await;
-            cleanup_ipc_file().await;
-            return Err(error.into());
-        }
-        started.push(app.clone());
-    }
-    if let Err(error) = save_desired_apps(&apps).await {
-        let _ = watch_command::stop_apps(&started).await;
-        return Err(error.into());
-    }
-    let desired = Arc::new(Mutex::new(apps));
-
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let control = Arc::new(DaemonControl {
-        operation: Mutex::new(()),
-        shutdown: shutdown_tx,
-        watchers: Mutex::new(watchers),
-    });
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let _operation = control.operation.lock().await;
-                if *shutdown_rx.borrow() { break; }
-                let apps = desired.lock().await.clone();
-                if let Err(error) = watch_command::reconcile_watches(&apps, &mut *control.watchers.lock().await).await {
-                    eprintln!("failed to reconcile file watchers: {error}");
-                }
-                let processes = match list_apps().await {
-                    Ok(processes) => processes,
-                    Err(error) => {
-                        eprintln!("failed to list managed apps during daemon reconciliation: {error}");
-                        continue;
-                    }
-                };
-                for app in &apps {
-                    let process = processes.iter().find(|process| process.name == app.name);
-                    match process {
-                        Some(process) if matches!(process.status, procwatch_core::ProcessStatus::Running) => {
-                            match policy_restart_reason(app, process) {
-                                Ok(Some(reason)) => {
-                                    eprintln!("restarting {}: {reason}", app.name);
-                                    if let Err(error) = restart_app_supervised(app).await {
-                                        eprintln!("failed to restart {}: {error}", app.name);
-                                    }
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    eprintln!("failed to evaluate restart policy for {}: {error}", app.name);
-                                }
-                            }
-                        }
-                        Some(process) if app.restart.autorestart => {
-                            match restart_backoff_remaining_now(app, process) {
-                                Ok(Some(_remaining)) => {}
-                                Ok(None) => {
-                                    if let Err(error) = start_app_supervised(app).await {
-                                        eprintln!("failed to start {} during daemon reconciliation: {error}", app.name);
-                                    }
-                                }
-                                Err(error) => {
-                                    eprintln!("restart limit reached for {}: {error}", app.name);
-                                }
-                            }
-                        }
-                        None if app.restart.autorestart => {
-                            if let Err(error) = start_app_supervised(app).await {
-                                eprintln!("failed to start {} during daemon reconciliation: {error}", app.name);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            result = accept_ipc(&listener) => {
-                if let Ok(stream) = result {
-                    let desired = desired.clone();
-                    let control = control.clone();
-                    tokio::spawn(async move {
-                        let _ = handle_ipc(stream, desired, control).await;
-                    });
-                }
-            }
-            _ = &mut shutdown => break,
-            _ = shutdown_rx.changed() => break,
-        }
-    }
-    let _operation = control.operation.lock().await;
-    watch_command::stop_apps(&desired.lock().await).await?;
-    cleanup_ipc_file().await;
-    let _ = tokio::fs::remove_file(procwatch_home().join("daemon/daemon.pid")).await;
-    Ok(())
 }
 
 async fn daemon_service_run(config: PathBuf) -> Result<()> {
@@ -1543,645 +984,8 @@ fn terminate_windows_child(child: &mut std::process::Child) -> Result<()> {
     Ok(())
 }
 
-async fn tui(config: Option<PathBuf>) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    let result = run_tui(&mut terminal, config).await;
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-    result
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TuiFocus {
-    Processes,
-    ConfigApps,
-}
-
-struct TuiModel {
-    processes: Vec<ManagedProcess>,
-    config_apps: Vec<ResolvedAppSpec>,
-    focus: TuiFocus,
-    selected_process: usize,
-    selected_config_app: usize,
-    filter: String,
-    filter_editing: bool,
-    logs: Vec<String>,
-    message: String,
-}
-
-async fn run_tui(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    config: Option<PathBuf>,
-) -> Result<()> {
-    let (config_apps, message) = load_tui_config_apps(config).await?;
-    let mut model = TuiModel {
-        processes: Vec::new(),
-        config_apps,
-        focus: TuiFocus::Processes,
-        selected_process: 0,
-        selected_config_app: 0,
-        filter: String::new(),
-        filter_editing: false,
-        logs: Vec::new(),
-        message,
-    };
-    refresh_tui_model(&mut model).await?;
-    let mut last_refresh = std::time::Instant::now();
-
-    loop {
-        terminal.draw(|frame| render_tui(frame, &model))?;
-        if event::poll(std::time::Duration::from_millis(150))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if model.filter_editing {
-                    match key.code {
-                        KeyCode::Enter => model.filter_editing = false,
-                        KeyCode::Esc => model.filter_editing = false,
-                        KeyCode::Backspace => {
-                            model.filter.pop();
-                            clamp_tui_selection(&mut model);
-                            refresh_tui_model(&mut model).await?;
-                        }
-                        KeyCode::Char(value) => {
-                            model.filter.push(value);
-                            clamp_tui_selection(&mut model);
-                            refresh_tui_model(&mut model).await?;
-                        }
-                        _ => {}
-                    }
-                    last_refresh = std::time::Instant::now();
-                    continue;
-                }
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
-                    KeyCode::Char('/') => {
-                        model.filter.clear();
-                        model.filter_editing = true;
-                        clamp_tui_selection(&mut model);
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Tab if !model.config_apps.is_empty() => {
-                        model.focus = match model.focus {
-                            TuiFocus::Processes => TuiFocus::ConfigApps,
-                            TuiFocus::ConfigApps => TuiFocus::Processes,
-                        };
-                    }
-                    KeyCode::Up => move_tui_selection(&mut model, -1),
-                    KeyCode::Down => move_tui_selection(&mut model, 1),
-                    KeyCode::Char('a') => {
-                        model.message = tui_start_all(&model.config_apps).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('s') => {
-                        model.message = tui_start_selected(&model).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
-                        model.message = tui_stop_selected(&model).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('r') => {
-                        model.message = tui_restart_selected(&model).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('l') => {
-                        model.message = tui_reload_selected(&model).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('+') | KeyCode::Char('=') => {
-                        model.message = tui_scale_selected(&mut model, 1).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('-') => {
-                        model.message = tui_scale_selected(&mut model, -1).await;
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    KeyCode::Char('R') => {
-                        model.message = "refreshed".to_string();
-                        refresh_tui_model(&mut model).await?;
-                    }
-                    _ => {}
-                }
-                last_refresh = std::time::Instant::now();
-            }
-        }
-
-        if last_refresh.elapsed() >= std::time::Duration::from_secs(1) {
-            refresh_tui_model(&mut model).await?;
-            last_refresh = std::time::Instant::now();
-        }
-    }
-    Ok(())
-}
-
-async fn load_tui_config_apps(config: Option<PathBuf>) -> Result<(Vec<ResolvedAppSpec>, String)> {
-    if let Some(config) = config {
-        return Ok((
-            resolve_apps(Some(config)).await?,
-            "config loaded".to_string(),
-        ));
-    }
-
-    match resolve_config(None) {
-        Ok(config) => Ok((
-            load_config_apps(&config).await?,
-            format!("config loaded from {}", config.display()),
-        )),
-        Err(_) => Ok((
-            Vec::new(),
-            "no config loaded; pass procwatch tui <config> for start/restart/reload actions"
-                .to_string(),
-        )),
-    }
-}
-
-async fn refresh_tui_model(model: &mut TuiModel) -> Result<()> {
-    model.processes = current_processes().await.unwrap_or_default();
-    clamp_tui_selection(model);
-    model.logs = selected_tui_logs(model)
-        .await
-        .unwrap_or_else(|error| vec![format!("failed to read logs: {error}")]);
-    Ok(())
-}
-
-fn clamp_tui_selection(model: &mut TuiModel) {
-    let process_len = filtered_process_indices(model).len();
-    if model.selected_process >= process_len {
-        model.selected_process = process_len.saturating_sub(1);
-    }
-    let config_len = filtered_config_app_indices(model).len();
-    if model.selected_config_app >= config_len {
-        model.selected_config_app = config_len.saturating_sub(1);
-    }
-}
-
-fn move_tui_selection(model: &mut TuiModel, delta: isize) {
-    let len = match model.focus {
-        TuiFocus::Processes => filtered_process_indices(model).len(),
-        TuiFocus::ConfigApps => filtered_config_app_indices(model).len(),
-    };
-    if len == 0 {
-        return;
-    }
-    let current = match model.focus {
-        TuiFocus::Processes => model.selected_process,
-        TuiFocus::ConfigApps => model.selected_config_app,
-    };
-    let next = (current as isize + delta).clamp(0, len as isize - 1) as usize;
-    match model.focus {
-        TuiFocus::Processes => model.selected_process = next,
-        TuiFocus::ConfigApps => model.selected_config_app = next,
-    }
-}
-
-async fn selected_tui_logs(model: &TuiModel) -> Result<Vec<String>> {
-    let Some(process) = selected_tui_process(model) else {
-        return Ok(vec!["no selected process".to_string()]);
-    };
-    let mut lines = Vec::new();
-    lines.push(format!("stdout {}", process.out_log.display()));
-    lines.extend(
-        tail_file(&process.out_log, 10)
-            .await?
-            .into_iter()
-            .map(|line| decorate_log_line(process, "stdout", &line)),
-    );
-    if process.err_log != process.out_log {
-        lines.push(format!("stderr {}", process.err_log.display()));
-        lines.extend(
-            tail_file(&process.err_log, 8)
-                .await?
-                .into_iter()
-                .map(|line| decorate_log_line(process, "stderr", &line)),
-        );
-    }
-    Ok(lines)
-}
-
-fn render_tui(frame: &mut Frame<'_>, model: &TuiModel) {
-    let area = frame.area();
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(10),
-            Constraint::Length(3),
-        ])
-        .split(area);
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(vertical[1]);
-    let left = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-        .split(body[0]);
-
-    frame.render_widget(
-        Paragraph::new(format!(
-            "Procwatch TUI  |  {} process(es)  |  {} config app(s)  |  filter: {}{}",
-            model.processes.len(),
-            model.config_apps.len(),
-            if model.filter.is_empty() {
-                "-"
-            } else {
-                &model.filter
-            },
-            if model.filter_editing { " <" } else { "" }
-        ))
-        .block(Block::default().borders(Borders::ALL)),
-        vertical[0],
-    );
-    render_process_table(frame, left[0], model);
-    render_config_table(frame, left[1], model);
-    render_detail_panel(frame, body[1], model);
-    frame.render_widget(
-        Paragraph::new(format!(
-            "Tab switch  Up/Down select  / filter  a start all  s start  x stop  r restart  l reload  +/- scale  R refresh  q quit  |  {}",
-            model.message
-        ))
-        .wrap(Wrap { trim: true })
-        .block(Block::default().borders(Borders::ALL)),
-        vertical[2],
-    );
-}
-
-fn render_process_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
-    let filtered = filtered_process_indices(model);
-    let rows = filtered
-        .iter()
-        .filter_map(|index| model.processes.get(*index))
-        .map(|process| {
-            Row::new([
-                Cell::from(process.name.clone()),
-                Cell::from(process.pid.to_string()),
-                Cell::from(process_status_label(&process.status)),
-                Cell::from(process.restart_count.to_string()),
-                Cell::from(process.command.display_command()),
-            ])
-        });
-    let title = if model.focus == TuiFocus::Processes {
-        "Processes *"
-    } else {
-        "Processes"
-    };
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(22),
-            Constraint::Length(8),
-            Constraint::Length(9),
-            Constraint::Length(9),
-            Constraint::Min(18),
-        ],
-    )
-    .header(
-        Row::new(["Name", "PID", "Status", "Restarts", "Command"]).style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .block(Block::default().title(title).borders(Borders::ALL))
-    .row_highlight_style(Style::default().bg(Color::DarkGray));
-    let mut state = TableState::default();
-    if !filtered.is_empty() {
-        state.select(Some(model.selected_process));
-    }
-    frame.render_stateful_widget(table, area, &mut state);
-}
-
-fn render_config_table(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
-    let filtered = filtered_config_app_indices(model);
-    let rows = filtered
-        .iter()
-        .filter_map(|index| model.config_apps.get(*index))
-        .map(|app| {
-            Row::new([
-                Cell::from(app.name.clone()),
-                Cell::from(exec_mode_label(app.exec_mode)),
-                Cell::from(instances_label(&app.instances)),
-                Cell::from(app.cwd.display().to_string()),
-            ])
-        });
-    let title = if model.focus == TuiFocus::ConfigApps {
-        "Config Apps *"
-    } else {
-        "Config Apps"
-    };
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(22),
-            Constraint::Length(8),
-            Constraint::Length(9),
-            Constraint::Min(20),
-        ],
-    )
-    .header(
-        Row::new(["Name", "Mode", "Instances", "CWD"]).style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-    )
-    .block(Block::default().title(title).borders(Borders::ALL))
-    .row_highlight_style(Style::default().bg(Color::DarkGray));
-    let mut state = TableState::default();
-    if !filtered.is_empty() {
-        state.select(Some(model.selected_config_app));
-    }
-    frame.render_stateful_widget(table, area, &mut state);
-}
-
-fn render_detail_panel(frame: &mut Frame<'_>, area: Rect, model: &TuiModel) {
-    let mut text = Vec::new();
-    if let Some(process) = selected_tui_process(model) {
-        text.push(format!("Name: {}", process.name));
-        text.push(format!("PID: {}", process.pid));
-        text.push(format!("Status: {}", process_status_label(&process.status)));
-        text.push(format!("Restarts: {}", process.restart_count));
-        text.push(format!("CWD: {}", process.cwd.display()));
-        text.push(format!("Started: {}", process.started_at));
-        if let Some(worker) = &process.worker_id {
-            text.push(format!("Worker: {worker}"));
-        }
-        if let Some(uptime_ms) = process.uptime_ms {
-            text.push(format!("Uptime: {uptime_ms} ms"));
-        }
-        if let Some(memory_bytes) = process.memory_bytes {
-            text.push(format!("Memory: {memory_bytes} bytes"));
-        }
-        if let Some(cpu_percent) = process.cpu_percent {
-            text.push(format!("CPU: {cpu_percent:.1}%"));
-        }
-        if let Some(code) = process.last_exit_code {
-            text.push(format!("Last exit code: {code}"));
-        }
-        if let Some(signal) = process.last_exit_signal {
-            text.push(format!("Last exit signal: {signal}"));
-        }
-        if let Some(last_exit_at) = process.last_exit_at {
-            text.push(format!("Last exit at: {last_exit_at}"));
-        }
-        text.push(String::new());
-    }
-    text.extend(model.logs.iter().cloned());
-    frame.render_widget(
-        Paragraph::new(text.join("\n"))
-            .wrap(Wrap { trim: false })
-            .block(
-                Block::default()
-                    .title("Details / Logs")
-                    .borders(Borders::ALL),
-            ),
-        area,
-    );
-}
-
 fn process_status_label(status: &ProcessStatus) -> String {
     format!("{status:?}").to_lowercase()
-}
-
-fn exec_mode_label(mode: ExecMode) -> &'static str {
-    match mode {
-        ExecMode::Fork => "fork",
-        ExecMode::Cluster => "cluster",
-    }
-}
-
-fn instances_label(instances: &Instances) -> String {
-    match instances {
-        Instances::Count(value) => value.to_string(),
-        Instances::Max(value) => value.clone(),
-    }
-}
-
-async fn tui_start_all(apps: &[ResolvedAppSpec]) -> String {
-    if apps.is_empty() {
-        return "no config apps loaded".to_string();
-    }
-    match manage_start_apps(apps.to_vec()).await {
-        Ok(count) => format!("started {count} app(s)"),
-        Err(error) => format!("start failed: {error}"),
-    }
-}
-
-async fn tui_start_selected(model: &TuiModel) -> String {
-    let Some(app) = selected_tui_app(model) else {
-        return "no config app selected".to_string();
-    };
-    match manage_start_apps(vec![app.clone()]).await {
-        Ok(_) => format!("started {}", app.name),
-        Err(error) => format!("start failed: {error}"),
-    }
-}
-
-async fn tui_stop_selected(model: &TuiModel) -> String {
-    let Some(process) = selected_tui_process(model) else {
-        return "no process selected".to_string();
-    };
-    match manage_stop_process(&process.name).await {
-        Ok(true) => format!("stopped {}", process.name),
-        Ok(false) => format!("no managed process named {}", process.name),
-        Err(error) => format!("stop failed: {error}"),
-    }
-}
-
-async fn tui_restart_selected(model: &TuiModel) -> String {
-    let Some(app) = selected_tui_app(model) else {
-        return "restart requires a loaded config app".to_string();
-    };
-    match manage_restart_apps(vec![app.clone()]).await {
-        Ok(_) => format!("restarted {}", app.name),
-        Err(error) => format!("restart failed: {error}"),
-    }
-}
-
-async fn tui_reload_selected(model: &TuiModel) -> String {
-    let Some(app) = selected_tui_app(model) else {
-        return "reload requires a loaded config app".to_string();
-    };
-    match manage_reload_apps(vec![app.clone()]).await {
-        Ok(_) => format!("reloaded {}", app.name),
-        Err(error) => format!("reload failed: {error}"),
-    }
-}
-
-async fn tui_scale_selected(model: &mut TuiModel, delta: i32) -> String {
-    let Some(index) = selected_tui_app_index(model) else {
-        return "scale requires a loaded config app".to_string();
-    };
-    let mut app = model.config_apps[index].clone();
-    if app.exec_mode != ExecMode::Cluster {
-        return format!("{} is not a cluster app", app.name);
-    }
-
-    let current = match resolve_instances(&app.instances) {
-        Ok(current) => current as i32,
-        Err(error) => return format!("scale failed: {error}"),
-    };
-    let next = (current + delta).clamp(1, u16::MAX as i32) as u16;
-    if next as i32 == current {
-        return format!("{} already has {current} worker(s)", app.name);
-    }
-    app.instances = Instances::Count(next);
-
-    match manage_scale_apps(vec![app.clone()]).await {
-        Ok(_) => {
-            model.config_apps[index] = app.clone();
-            format!("scaled {} to {next} worker(s)", app.name)
-        }
-        Err(error) => format!("scale failed: {error}"),
-    }
-}
-
-fn selected_tui_app(model: &TuiModel) -> Option<&ResolvedAppSpec> {
-    selected_tui_app_index(model).and_then(|index| model.config_apps.get(index))
-}
-
-fn selected_tui_app_index(model: &TuiModel) -> Option<usize> {
-    match model.focus {
-        TuiFocus::ConfigApps => filtered_config_app_indices(model)
-            .get(model.selected_config_app)
-            .copied(),
-        TuiFocus::Processes => {
-            let process = selected_tui_process(model)?;
-            model
-                .config_apps
-                .iter()
-                .position(|app| app.name == process.name)
-        }
-    }
-}
-
-fn selected_tui_process(model: &TuiModel) -> Option<&ManagedProcess> {
-    filtered_process_indices(model)
-        .get(model.selected_process)
-        .and_then(|index| model.processes.get(*index))
-}
-
-fn filtered_process_indices(model: &TuiModel) -> Vec<usize> {
-    model
-        .processes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, process)| {
-            tui_name_matches_filter(&process.name, &model.filter).then_some(index)
-        })
-        .collect()
-}
-
-fn filtered_config_app_indices(model: &TuiModel) -> Vec<usize> {
-    model
-        .config_apps
-        .iter()
-        .enumerate()
-        .filter_map(|(index, app)| {
-            tui_name_matches_filter(&app.name, &model.filter).then_some(index)
-        })
-        .collect()
-}
-
-fn tui_name_matches_filter(name: &str, filter: &str) -> bool {
-    filter.trim().is_empty() || name.to_lowercase().contains(&filter.to_lowercase())
-}
-
-async fn manage_start_apps(apps: Vec<ResolvedAppSpec>) -> Result<usize> {
-    for app in &apps {
-        validate_app(app)?;
-    }
-    if let Some(response) = try_daemon_request(IpcRequest::StartApps { apps: apps.clone() }).await?
-    {
-        return ipc_payload_count(response, "started");
-    }
-    let mut count = 0;
-    for app in &apps {
-        start_app(app).await?;
-        count += 1;
-    }
-    Ok(count)
-}
-
-async fn manage_restart_apps(apps: Vec<ResolvedAppSpec>) -> Result<usize> {
-    for app in &apps {
-        validate_app(app)?;
-    }
-    if let Some(response) =
-        try_daemon_request(IpcRequest::RestartApps { apps: apps.clone() }).await?
-    {
-        return ipc_payload_count(response, "restarted");
-    }
-    let mut count = 0;
-    for app in &apps {
-        restart_app(app).await?;
-        count += 1;
-    }
-    Ok(count)
-}
-
-async fn manage_reload_apps(apps: Vec<ResolvedAppSpec>) -> Result<usize> {
-    for app in &apps {
-        validate_app(app)?;
-    }
-    if let Some(response) =
-        try_daemon_request(IpcRequest::ReloadApps { apps: apps.clone() }).await?
-    {
-        return ipc_payload_count(response, "reloaded");
-    }
-    let mut count = 0;
-    for app in &apps {
-        reload_app(app).await?;
-        count += 1;
-    }
-    Ok(count)
-}
-
-async fn manage_scale_apps(apps: Vec<ResolvedAppSpec>) -> Result<usize> {
-    for app in &apps {
-        validate_app(app)?;
-    }
-    if let Some(response) = try_daemon_request(IpcRequest::ScaleApps { apps: apps.clone() }).await?
-    {
-        return ipc_payload_count(response, "scaled");
-    }
-    let mut count = 0;
-    for app in &apps {
-        scale_app(app).await?;
-        count += 1;
-    }
-    Ok(count)
-}
-
-async fn manage_stop_process(name: &str) -> Result<bool> {
-    if let Some(response) = try_daemon_request(IpcRequest::Stop {
-        name: name.to_string(),
-    })
-    .await?
-    {
-        let payload = ensure_ipc_ok(response)?;
-        return Ok(!payload
-            .get("stopped")
-            .map(serde_json::Value::is_null)
-            .unwrap_or(false));
-    }
-    Ok(stop_app(name).await?.is_some())
-}
-
-fn ipc_payload_count(response: IpcResponse, key: &str) -> Result<usize> {
-    let payload = ensure_ipc_ok(response)?;
-    Ok(payload
-        .get(key)
-        .and_then(|value| value.as_array())
-        .map(Vec::len)
-        .unwrap_or(0))
 }
 
 fn ensure_ipc_ok(response: IpcResponse) -> Result<serde_json::Value> {
@@ -2362,6 +1166,9 @@ async fn send_ipc_inner(request: IpcRequest) -> Result<IpcResponse> {
         anyhow::bail!("daemon closed IPC connection without a response");
     }
     let response: IpcResponse = serde_json::from_str(&line)?;
+    if response.request_id != envelope.request_id {
+        anyhow::bail!("daemon response did not match this request");
+    }
     if response.version != IPC_VERSION {
         anyhow::bail!(
             "daemon IPC version mismatch: client={} daemon={}",
@@ -2422,7 +1229,10 @@ async fn handle_ipc(
         )
     } else {
         match envelope.request {
-            IpcRequest::Ping => ok_response(request_id, serde_json::json!({ "pong": true })),
+            IpcRequest::Ping => ok_response(
+                request_id,
+                serde_json::json!({ "pong": true, "pid": std::process::id() }),
+            ),
             IpcRequest::List => match list_apps().await {
                 Ok(processes) => {
                     ok_response(request_id, serde_json::json!({ "processes": processes }))
@@ -2437,14 +1247,15 @@ async fn handle_ipc(
                 Err(error) => error_response(request_id, error.to_string()),
             },
             IpcRequest::Shutdown => match stop_daemon_apps(&desired).await {
-                Ok(processes) => {
-                    ok_response(request_id, serde_json::json!({ "stopped": processes }))
-                }
+                Ok(processes) => ok_response(
+                    request_id,
+                    serde_json::json!({ "stopped": processes, "pid": std::process::id() }),
+                ),
                 Err(error) => error_response(request_id, error.to_string()),
             },
             IpcRequest::Stop { name } => {
                 if name == "all" {
-                    match stop_daemon_apps(&desired).await {
+                    match management::stop_all_managed(&desired).await {
                         Ok(processes) => {
                             {
                                 desired.lock().await.clear();
@@ -2480,28 +1291,48 @@ async fn handle_ipc(
                 }
             }
             IpcRequest::Start { config } => match load_config_apps(&config).await {
-                Ok(loaded) => start_desired_apps(request_id, loaded, desired.clone()).await,
+                Ok(loaded) => {
+                    Action::Start
+                        .daemon(request_id, loaded, desired.clone())
+                        .await
+                }
                 Err(error) => error_response(request_id, error.to_string()),
             },
             IpcRequest::StartApps { apps } => {
-                start_desired_apps(request_id, apps, desired.clone()).await
+                Action::Start
+                    .daemon(request_id, apps, desired.clone())
+                    .await
             }
             IpcRequest::Restart { config } => match load_config_apps(&config).await {
-                Ok(loaded) => restart_desired_apps(request_id, loaded, desired.clone()).await,
+                Ok(loaded) => {
+                    Action::Restart
+                        .daemon(request_id, loaded, desired.clone())
+                        .await
+                }
                 Err(error) => error_response(request_id, error.to_string()),
             },
             IpcRequest::RestartApps { apps } => {
-                restart_desired_apps(request_id, apps, desired.clone()).await
+                Action::Restart
+                    .daemon(request_id, apps, desired.clone())
+                    .await
             }
             IpcRequest::Reload { config } => match load_config_apps(&config).await {
-                Ok(loaded) => reload_desired_apps(request_id, loaded, desired.clone()).await,
+                Ok(loaded) => {
+                    Action::Reload
+                        .daemon(request_id, loaded, desired.clone())
+                        .await
+                }
                 Err(error) => error_response(request_id, error.to_string()),
             },
             IpcRequest::ReloadApps { apps } => {
-                reload_desired_apps(request_id, apps, desired.clone()).await
+                Action::Reload
+                    .daemon(request_id, apps, desired.clone())
+                    .await
             }
             IpcRequest::ScaleApps { apps } => {
-                scale_desired_apps(request_id, apps, desired.clone()).await
+                Action::Scale
+                    .daemon(request_id, apps, desired.clone())
+                    .await
             }
         }
     };
@@ -2516,97 +1347,14 @@ async fn handle_ipc(
         }
     }
     let mut stream = reader.into_inner();
-    stream
-        .write_all(format!("{}\n", serde_json::to_string(&response)?).as_bytes())
-        .await?;
+    // A stalled reader must not hold the daemon operation lock indefinitely.
+    let reply = format!("{}\n", serde_json::to_string(&response)?);
+    let result = tokio::time::timeout(COMMAND_TIMEOUT, stream.write_all(reply.as_bytes())).await;
     if shutting_down && response.ok {
         let _ = control.shutdown.send(true);
     }
+    result.context("timed out sending daemon response")??;
     Ok(())
-}
-
-async fn start_desired_apps(
-    request_id: String,
-    apps: Vec<ResolvedAppSpec>,
-    desired: DesiredApps,
-) -> IpcResponse {
-    let mut started = Vec::new();
-    for app in &apps {
-        if let Err(error) = validate_app(app) {
-            return error_response(request_id, error.to_string());
-        }
-        match start_app_supervised(app).await {
-            Ok(process) => started.push(process),
-            Err(error) => return error_response(request_id, error.to_string()),
-        }
-    }
-    match merge_desired_apps(desired, apps).await {
-        Ok(()) => ok_response(request_id, serde_json::json!({ "started": started })),
-        Err(error) => error_response(request_id, error.to_string()),
-    }
-}
-
-async fn restart_desired_apps(
-    request_id: String,
-    apps: Vec<ResolvedAppSpec>,
-    desired: DesiredApps,
-) -> IpcResponse {
-    let mut restarted = Vec::new();
-    for app in &apps {
-        if let Err(error) = validate_app(app) {
-            return error_response(request_id, error.to_string());
-        }
-        match restart_app_supervised(app).await {
-            Ok(process) => restarted.push(process),
-            Err(error) => return error_response(request_id, error.to_string()),
-        }
-    }
-    match merge_desired_apps(desired, apps).await {
-        Ok(()) => ok_response(request_id, serde_json::json!({ "restarted": restarted })),
-        Err(error) => error_response(request_id, error.to_string()),
-    }
-}
-
-async fn reload_desired_apps(
-    request_id: String,
-    apps: Vec<ResolvedAppSpec>,
-    desired: DesiredApps,
-) -> IpcResponse {
-    let mut reloaded = Vec::new();
-    for app in &apps {
-        if let Err(error) = validate_app(app) {
-            return error_response(request_id, error.to_string());
-        }
-        match reload_app_supervised(app).await {
-            Ok(process) => reloaded.push(process),
-            Err(error) => return error_response(request_id, error.to_string()),
-        }
-    }
-    match merge_desired_apps(desired, apps).await {
-        Ok(()) => ok_response(request_id, serde_json::json!({ "reloaded": reloaded })),
-        Err(error) => error_response(request_id, error.to_string()),
-    }
-}
-
-async fn scale_desired_apps(
-    request_id: String,
-    apps: Vec<ResolvedAppSpec>,
-    desired: DesiredApps,
-) -> IpcResponse {
-    let mut scaled = Vec::new();
-    for app in &apps {
-        if let Err(error) = validate_app(app) {
-            return error_response(request_id, error.to_string());
-        }
-        match scale_app_supervised(app).await {
-            Ok(process) => scaled.push(process),
-            Err(error) => return error_response(request_id, error.to_string()),
-        }
-    }
-    match merge_desired_apps(desired, apps).await {
-        Ok(()) => ok_response(request_id, serde_json::json!({ "scaled": scaled })),
-        Err(error) => error_response(request_id, error.to_string()),
-    }
 }
 
 fn ok_response(request_id: String, payload: serde_json::Value) -> IpcResponse {
@@ -3313,7 +2061,7 @@ fn resolve_config(path: Option<PathBuf>) -> Result<PathBuf> {
         anyhow::bail!("config not found: {}", path.display());
     }
 
-    find_config(&std::env::current_dir()?).context("no ecosystem config found in current directory")
+    find_config(&std::env::current_dir()?).context("no ecosystem config found in the current directory. Run `procwatch init` or pass a config path")
 }
 
 async fn resolve_apps(target: Option<PathBuf>) -> Result<Vec<procwatch_core::ResolvedAppSpec>> {
@@ -3358,44 +2106,30 @@ async fn resolve_apps(target: Option<PathBuf>) -> Result<Vec<procwatch_core::Res
     load_config_apps(&config).await
 }
 
-async fn resolve_apps_or_desired(
-    target: Option<PathBuf>,
-) -> Result<Vec<procwatch_core::ResolvedAppSpec>> {
-    if let Some(selector) = target
-        .as_ref()
-        .filter(|target| target.components().count() == 1 && target.extension().is_none())
-    {
-        if let Ok(apps) = resolve_desired_apps(selector).await {
-            return Ok(apps);
-        }
-    }
-    if let Some(target) = target.as_ref().filter(|target| !target.exists()) {
-        return resolve_desired_apps(target).await;
-    }
-
-    resolve_apps(target).await
-}
-
-async fn resolve_desired_apps(selector: &std::path::Path) -> Result<Vec<ResolvedAppSpec>> {
-    let name = selector.to_string_lossy();
-    let desired = load_desired_apps().await?;
-    let selected = if name == "all" {
-        desired
-    } else {
-        let process_name = resolve_process_selector_name(&name).await;
-        desired
-            .into_iter()
-            .filter(|app| app.name == name || app.name == process_name)
-            .collect::<Vec<_>>()
+async fn resolve_apps_or_desired(target: Option<PathBuf>) -> Result<Vec<ResolvedAppSpec>> {
+    let Some(selector) = target.as_ref() else {
+        return resolve_apps(None).await;
     };
-
-    if selected.is_empty() {
-        anyhow::bail!(
-            "no desired app named {name}; pass an ecosystem config path or start the app through the daemon first"
-        );
+    if selector.components().count() != 1 || (selector.exists() && selector.extension().is_some()) {
+        return resolve_apps(target).await;
     }
-
-    Ok(selected)
+    let name = selector.to_string_lossy();
+    let mut apps = load_desired_apps().await?;
+    let standalone = procwatch_process::load_standalone_apps().await?;
+    merge_app_specs(&mut apps, standalone);
+    if name != "all" {
+        let resolved = resolve_process_selector_name(&name).await?;
+        apps.retain(|app| app.name == resolved);
+    }
+    if !apps.is_empty() {
+        return Ok(apps);
+    }
+    if selector.exists() && name != "all" {
+        return resolve_apps(target).await;
+    }
+    anyhow::bail!(
+        "no saved app matches '{name}'. Run `procwatch list` or pass a config or script path"
+    )
 }
 
 fn looks_like_config(path: &std::path::Path) -> bool {
@@ -3451,22 +2185,26 @@ async fn ipc_hint_exists() -> bool {
     }
 }
 
-fn print_ipc_response(response: IpcResponse, json: bool) -> Result<()> {
-    if json {
-        print_json(serde_json::to_value(&response)?)?;
-        if !response.ok {
-            anyhow::bail!(response
-                .error
-                .unwrap_or_else(|| "daemon request failed".to_string()));
-        }
-    } else if response.ok {
-        println!("{}", serde_json::to_string_pretty(&response.payload)?);
-    } else {
-        anyhow::bail!(response
-            .error
-            .unwrap_or_else(|| "daemon request failed".to_string()));
+#[derive(Debug)]
+struct DaemonFailure(IpcResponse);
+
+impl std::fmt::Display for DaemonFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.error.as_deref().unwrap_or("daemon request failed"))
     }
-    Ok(())
+}
+
+impl std::error::Error for DaemonFailure {}
+
+fn print_ipc_response(response: IpcResponse, json: bool) -> Result<()> {
+    if !response.ok {
+        return Err(DaemonFailure(response).into());
+    }
+    if json {
+        print_json(serde_json::to_value(&response)?)
+    } else {
+        output::print_payload(response.payload, false)
+    }
 }
 
 async fn print_new_log_bytes(
@@ -3487,21 +2225,12 @@ async fn print_new_log_bytes(
 }
 
 fn decorate_log_line(process: &ManagedProcess, stream: &str, line: &str) -> String {
-    format!(
-        "{} [{}] [worker:{}] {} | {}",
-        log_timestamp(),
-        process.name,
-        process.worker_id.as_deref().unwrap_or("-"),
-        stream,
-        line
-    )
-}
-
-fn log_timestamp() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let worker = process
+        .worker_id
+        .as_ref()
+        .map(|id| format!("/{id}"))
         .unwrap_or_default();
-    format!("{}.{:03}Z", now.as_secs(), now.subsec_millis())
+    format!("[{}{worker}] {stream} | {line}", process.name)
 }
 
 #[cfg(test)]
@@ -3516,16 +2245,17 @@ mod tests {
             ..ManagedProcess::default()
         };
 
-        assert!(process_matches_selector(&process, "api"));
-        assert!(process_matches_selector(&process, "4242"));
-        assert!(!process_matches_selector(&process, "worker"));
-    }
-
-    #[test]
-    fn tui_filter_matches_case_insensitive_substrings() {
-        assert!(tui_name_matches_filter("PaymentsApi", "payments"));
-        assert!(tui_name_matches_filter("PaymentsApi", "API"));
-        assert!(tui_name_matches_filter("PaymentsApi", ""));
-        assert!(!tui_name_matches_filter("PaymentsApi", "worker"));
+        let processes = [process];
+        assert_eq!(selector_name(&processes, "api"), "api");
+        assert_eq!(selector_name(&processes, "4242"), "api");
+        assert_eq!(selector_name(&processes, "worker"), "worker");
+        let numeric = ManagedProcess {
+            name: "4242".into(),
+            pid: 7,
+            ..Default::default()
+        };
+        let selected = select_processes(vec![processes[0].clone(), numeric], Some("4242"));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].pid, 7);
     }
 }

@@ -81,10 +81,22 @@ try {
   const cluster = config("ecosystem.cluster", [{ name: "cluster", script: "server.cjs", exec_mode: "cluster", instances: 2 }]);
   command("start", cluster);
   await waitUntil("cluster ready", () => logContains("cluster", "ready"));
-  const clusterPid = processes().find((p) => p.name === "cluster").pid;
+  const clusterProcess = () => processes().find((p) => p.name === "cluster");
+  const clusterPid = clusterProcess().pid;
+  assert.equal(clusterProcess().exec_mode, "cluster");
+  assert.equal(clusterProcess().instances, 2);
+  const changed = config("ecosystem.changed", [
+    { name: "cluster", script: "server.cjs", exec_mode: "cluster", instances: 2, env: { NEW_ENV: "yes" } }
+  ]);
+  const refused = spawnSync(binary, ["--json", "reload", changed], options);
+  assert.notEqual(refused.status, 0);
+  assert.match(JSON.parse(refused.stdout).error, /restart/i);
+  assert.equal(clusterProcess().command.env.NEW_ENV, undefined);
   command("scale", "cluster", "1");
-  command("reload", "cluster");
-  assert.equal(processes().find((p) => p.name === "cluster").pid, clusterPid);
+  command("reload", cluster); // The config still specifies the initial count.
+  assert.equal(clusterProcess().pid, clusterPid);
+  assert.equal(JSON.parse(clusterProcess().command.args[1]).instances, 1);
+  assert.equal(clusterProcess().instances, 1);
 
   const invalid = config("ecosystem.invalid", [{ name: "bad", script: "missing.cjs" }]);
   const failed = spawnSync(binary, ["--json", "start", invalid], options);
@@ -96,6 +108,7 @@ try {
   command("daemon", "start", basic);
   const restored = new Set(processes().map((p) => p.name));
   for (const name of ["basic", "typed", "package-script", "cluster"]) assert.ok(restored.has(name), `restore ${name}`);
+  assert.equal(JSON.parse(clusterProcess().command.args[1]).instances, 1, "restore scaled worker count");
   command("stop", "all");
   await delay(1200);
   assert.equal(processes().length, 0);
