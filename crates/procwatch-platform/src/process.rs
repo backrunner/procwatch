@@ -35,23 +35,19 @@ pub fn find_program(program: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn existing_program_candidate(path: &Path) -> Option<PathBuf> {
-    if path.exists() {
-        return Some(path.to_path_buf());
-    }
-
+    // npm installs a Unix shell script alongside the Windows command shim.
+    // Prefer a directly runnable Windows entry when both are present.
     #[cfg(windows)]
-    {
-        if path.extension().is_none() {
-            for extension in ["cmd", "exe", "bat", "ps1"] {
-                let candidate = path.with_extension(extension);
-                if candidate.exists() {
-                    return Some(candidate);
-                }
+    if path.extension().is_none() {
+        for extension in ["cmd", "exe", "bat"] {
+            let candidate = path.with_extension(extension);
+            if candidate.is_file() {
+                return Some(candidate);
             }
         }
     }
 
-    None
+    path.is_file().then(|| path.to_path_buf())
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
@@ -256,6 +252,19 @@ mod tests {
 
         assert_eq!(resolved, Some(program));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prefers_windows_command_shim_over_unix_script() {
+        let root = temp_dir("windows-bin");
+        let bin = root.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("tsx"), "#!/bin/sh").unwrap();
+        let shim = bin.join("tsx.cmd");
+        std::fs::write(&shim, "@echo off").unwrap();
+        assert_eq!(find_program("tsx", Some(&root)), Some(shim));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

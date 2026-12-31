@@ -998,6 +998,7 @@ dependencies = [
  "sysinfo",
  "tokio",
  "which",
+ "windows-sys",
 ]
 
 [[package]]

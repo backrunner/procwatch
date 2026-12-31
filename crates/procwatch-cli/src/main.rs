@@ -60,6 +60,8 @@ fn main() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    #[cfg(windows)]
+    procwatch_platform::isolate_stdio_pipes().context("isolate CLI pipes from child processes")?;
     cli.check_output_mode()?;
     if let Some(path) = &cli.service_env {
         service_environment::restore(path)?;
