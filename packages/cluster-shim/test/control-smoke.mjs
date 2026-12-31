@@ -1,5 +1,6 @@
+import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -20,7 +21,7 @@ const spec = {
     interpreter: "node",
     interpreterArgs: [],
     cwd: root,
-    env: {}
+    env: { WORKER_TEST_DIR: tempDir }
   }
 };
 
@@ -91,6 +92,7 @@ function sendControl(address, request) {
 
 try {
   const address = await waitForControlFile();
+  if (process.platform !== "win32") assert.equal(statSync(controlPath).mode & 0o077, 0);
   if (address.pid !== child.pid) {
     throw new Error(`control pid mismatch: expected ${child.pid}, got ${address.pid}`);
   }
@@ -104,6 +106,14 @@ try {
   if (reload.target !== 1) {
     throw new Error(`reload target mismatch: ${JSON.stringify(reload)}`);
   }
+
+  const previous = Number(readFileSync(path.join(tempDir, "worker.pid"), "utf8"));
+  writeFileSync(path.join(tempDir, "fail-start"), "1");
+  await assert.rejects(sendControl(address, { type: "reload" }), /before becoming ready/);
+  process.kill(previous, 0); // The failed replacement must leave the old worker running.
+  rmSync(path.join(tempDir, "fail-start"));
+  assert.equal((await sendControl(address, { type: "reload" })).workers, 1);
+  assert.notEqual(Number(readFileSync(path.join(tempDir, "worker.pid"), "utf8")), previous);
 } finally {
   child.kill("SIGTERM");
   await waitForExit(child, 1000);

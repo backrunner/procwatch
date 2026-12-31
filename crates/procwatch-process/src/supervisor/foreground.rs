@@ -26,7 +26,19 @@ pub(super) async fn run_app_foreground_inner(
             return Ok(());
         }
 
+        let memory_limit = app
+            .max_memory_restart
+            .as_deref()
+            .map(parse_memory_limit)
+            .transpose()?;
+        let interval_restart = app
+            .cron_restart
+            .as_deref()
+            .map(parse_restart_delay)
+            .transpose()?;
+
         let command = resolve_runtime_command(app)?;
+        let instances = resolve_instances(&app.instances)?;
         let log_paths = ensure_log_paths(app, logs_dir())
             .await
             .map_err(ProcwatchError::Io)?;
@@ -51,27 +63,19 @@ pub(super) async fn run_app_foreground_inner(
             name: app.name.clone(),
             pid,
             status: ProcessStatus::Running,
+            exec_mode: Some(app.exec_mode),
+            instances: Some(instances),
             cwd: command.cwd.clone(),
             command: command.clone(),
             started_at: Utc::now(),
+            os_start_time: process_start_time(pid),
             out_log: log_paths.out.clone(),
             err_log: log_paths.err.clone(),
             restart_count: restarts,
             ..ManagedProcess::default()
         };
-        upsert_process(process.clone()).await?;
+        register_child(&mut child, &process, None).await?;
         let started = std::time::Instant::now();
-        let memory_limit = app
-            .max_memory_restart
-            .as_deref()
-            .map(parse_memory_limit)
-            .transpose()?;
-        let interval_restart = app
-            .cron_restart
-            .as_deref()
-            .map(parse_restart_delay)
-            .transpose()?;
-
         let mut policy_restart = false;
         let status = loop {
             if let Some(status) = child.try_wait().map_err(ProcwatchError::Io)? {
@@ -82,13 +86,7 @@ pub(super) async fn run_app_foreground_inner(
                 tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_ok() && *shutdown.borrow() {
-                            terminate_process_tree(pid).await.map_err(ProcwatchError::Io)?;
-                            sleep(Duration::from_millis(500)).await;
-                            if is_process_alive(pid) {
-                                force_kill_process_tree(pid)
-                                    .await
-                                    .map_err(ProcwatchError::Io)?;
-                            }
+                            stop_managed_tree(&process, Some(&mut child)).await?;
                             break child.wait().await.map_err(ProcwatchError::Io)?;
                         }
                     }
@@ -115,11 +113,7 @@ pub(super) async fn run_app_foreground_inner(
                             }
                         }
                         policy_restart = true;
-                        terminate_process_tree(pid).await?;
-                        sleep(Duration::from_millis(500)).await;
-                        if is_process_alive(pid) {
-                            force_kill_process_tree(pid).await?;
-                        }
+                        stop_managed_tree(&process, Some(&mut child)).await?;
                         watcher.acknowledge();
                         break child.wait().await?;
                     }
@@ -131,15 +125,7 @@ pub(super) async fn run_app_foreground_inner(
             if let Some(limit) = memory_limit {
                 if process_memory_bytes(pid) > limit {
                     policy_restart = true;
-                    terminate_process_tree(pid)
-                        .await
-                        .map_err(ProcwatchError::Io)?;
-                    sleep(Duration::from_millis(500)).await;
-                    if is_process_alive(pid) {
-                        force_kill_process_tree(pid)
-                            .await
-                            .map_err(ProcwatchError::Io)?;
-                    }
+                    stop_managed_tree(&process, Some(&mut child)).await?;
                     break child.wait().await.map_err(ProcwatchError::Io)?;
                 }
             }
@@ -147,15 +133,7 @@ pub(super) async fn run_app_foreground_inner(
             if let Some(interval) = interval_restart {
                 if started.elapsed() >= interval {
                     policy_restart = true;
-                    terminate_process_tree(pid)
-                        .await
-                        .map_err(ProcwatchError::Io)?;
-                    sleep(Duration::from_millis(500)).await;
-                    if is_process_alive(pid) {
-                        force_kill_process_tree(pid)
-                            .await
-                            .map_err(ProcwatchError::Io)?;
-                    }
+                    stop_managed_tree(&process, Some(&mut child)).await?;
                     break child.wait().await.map_err(ProcwatchError::Io)?;
                 }
             }

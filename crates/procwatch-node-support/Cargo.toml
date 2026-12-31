@@ -3,6 +3,7 @@ name = "procwatch-node-support"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 authors.workspace = true
 
 [dependencies]
@@ -10,7 +11,6 @@ procwatch-core = { path = "../procwatch-core" }
 procwatch-platform = { path = "../procwatch-platform" }
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 which.workspace = true
 

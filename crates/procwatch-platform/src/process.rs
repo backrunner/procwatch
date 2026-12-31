@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::process::Stdio;
+
+#[cfg(unix)]
+use rustix::process::{self, Pid, Signal};
 
 pub fn find_program(program: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     let program_path = Path::new(program);
@@ -51,22 +55,41 @@ fn existing_program_candidate(path: &Path) -> Option<PathBuf> {
 }
 
 pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
     #[cfg(unix)]
     {
-        std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        unix_pid(pid).is_some_and(|id| process::test_kill_process(id).is_ok())
     }
 
     #[cfg(windows)]
     {
         process_snapshot(pid).is_some()
     }
+}
+
+/// An application can change its command line after launch, but its OS
+/// creation timestamp remains stable for the lifetime of the PID.
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    if pid <= 1 {
+        return None;
+    }
+    let id = sysinfo::Pid::from_u32(pid);
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[id]),
+        true,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    let process = system.process(id)?;
+    if matches!(
+        process.status(),
+        sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead
+    ) {
+        return None;
+    }
+    Some(process.start_time()).filter(|time| *time != 0)
 }
 
 pub fn process_command(pid: u32) -> Option<String> {
@@ -109,103 +132,115 @@ fn process_snapshot(pid: u32) -> Option<sysinfo::System> {
     Some(system)
 }
 
-pub async fn terminate_process(pid: u32) -> std::io::Result<()> {
+#[cfg(unix)]
+fn unix_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid).ok().and_then(Pid::from_raw)
+}
+
+#[cfg(unix)]
+fn signal_target(pid: u32, group: bool) -> std::io::Result<Pid> {
+    let invalid =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid process target");
+    let id = unix_pid(pid).ok_or_else(invalid)?;
+    // Pid 1 as a negative group identifier would select every signalable process.
+    if id == Pid::INIT || id == process::getpid() || (group && id == process::getpgrp()) {
+        return Err(invalid());
+    }
+    if group {
+        match process::getpgid(Some(id)) {
+            Ok(actual) if actual != id => return Err(invalid()),
+            // A group can outlive its leader when a descendant ignores SIGTERM.
+            Ok(_) | Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(id)
+}
+
+#[cfg(unix)]
+fn send_signal(pid: u32, group: bool, signal: Signal) -> std::io::Result<()> {
+    let id = signal_target(pid, group)?;
+    let result = if group {
+        process::kill_process_group(id, signal)
+    } else {
+        process::kill_process(id, signal)
+    };
+    match result {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn is_process_tree_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        tokio::process::Command::new("kill")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
+        signal_target(pid, true).is_ok_and(|id| process::test_kill_process_group(id).is_ok())
     }
-
     #[cfg(windows)]
     {
-        tokio::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
+        is_process_alive(pid)
     }
+}
 
+pub async fn terminate_process(pid: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    send_signal(pid, false, Signal::TERM)?;
+    #[cfg(windows)]
+    tokio::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await?;
     Ok(())
 }
 
 pub async fn force_kill_process(pid: u32) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        tokio::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
-    }
-
+    send_signal(pid, false, Signal::KILL)?;
     #[cfg(windows)]
-    {
-        tokio::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
-    }
-
+    tokio::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await?;
     Ok(())
 }
 
 pub async fn terminate_process_tree(pid: u32) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        let group = format!("-{pid}");
-        let status = tokio::process::Command::new("kill")
-            .args(["-TERM", "--", &group])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
-        if !status.success() {
-            terminate_process(pid).await?;
-        }
-    }
-
+    send_signal(pid, true, Signal::TERM)?;
     #[cfg(windows)]
-    {
-        terminate_process(pid).await?;
-    }
-
+    terminate_process(pid).await?;
     Ok(())
 }
 
 pub async fn force_kill_process_tree(pid: u32) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        let group = format!("-{pid}");
-        let status = tokio::process::Command::new("kill")
-            .args(["-9", "--", &group])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await?;
-        if !status.success() {
-            force_kill_process(pid).await?;
-        }
-    }
-
+    send_signal(pid, true, Signal::KILL)?;
     #[cfg(windows)]
-    {
-        force_kill_process(pid).await?;
-    }
-
+    force_kill_process(pid).await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unsafe_process_group_targets_before_signalling() {
+        for pid in [
+            0,
+            1,
+            u32::MAX,
+            std::process::id(),
+            process::getpgrp().as_raw_pid() as u32,
+        ] {
+            assert!(signal_target(pid, true).is_err());
+        }
+    }
 
     #[test]
     fn finds_program_in_ancestor_node_modules_bin() {

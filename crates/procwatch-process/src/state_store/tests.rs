@@ -149,7 +149,46 @@ async fn migrates_legacy_json_state() {
 async fn saves_and_loads_desired_apps() {
     let _lock = env_lock().lock().await;
     let _guard = ProcwatchHomeGuard::install("desired-apps");
-    let app = ResolvedAppSpec {
+    let app = test_app();
+    save_desired_apps(std::slice::from_ref(&app))
+        .await
+        .expect("desired app save should succeed");
+
+    assert_eq!(
+        load_desired_apps()
+            .await
+            .expect("desired app load should succeed"),
+        vec![app]
+    );
+}
+
+#[tokio::test]
+async fn standalone_specs_follow_their_process_and_never_enter_daemon_restore() {
+    let _lock = env_lock().lock().await;
+    let _guard = ProcwatchHomeGuard::install("standalone-apps");
+    let app = test_app();
+    let process = ManagedProcess {
+        name: app.name.clone(),
+        pid: 10,
+        ..Default::default()
+    };
+    upsert_process_with_spec(process.clone(), Some(app.clone()))
+        .await
+        .unwrap();
+    assert!(load_desired_apps().await.unwrap().is_empty());
+    assert!(!remove_process_if_pid(app.name.clone(), 9).await.unwrap());
+    assert_eq!(load_standalone_apps().await.unwrap(), vec![app.clone()]);
+    upsert_process(process.clone()).await.unwrap();
+    assert!(load_standalone_apps().await.unwrap().is_empty());
+    upsert_process_with_spec(process, Some(app.clone()))
+        .await
+        .unwrap();
+    assert!(remove_process_if_pid(app.name, 10).await.unwrap());
+    assert!(load_standalone_apps().await.unwrap().is_empty());
+}
+
+fn test_app() -> ResolvedAppSpec {
+    ResolvedAppSpec {
         name: "api".to_string(),
         script: Some(PathBuf::from("server.js")),
         command: None,
@@ -168,16 +207,5 @@ async fn saves_and_loads_desired_apps() {
         max_memory_restart: None,
         cron_restart: None,
         log: LogPolicy::default(),
-    };
-
-    save_desired_apps(std::slice::from_ref(&app))
-        .await
-        .expect("desired app save should succeed");
-
-    assert_eq!(
-        load_desired_apps()
-            .await
-            .expect("desired app load should succeed"),
-        vec![app]
-    );
+    }
 }

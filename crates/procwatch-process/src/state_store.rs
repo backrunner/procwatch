@@ -33,7 +33,17 @@ pub async fn save_processes(processes: &[ManagedProcess]) -> ProcwatchResult<()>
 }
 
 pub async fn load_desired_apps() -> ProcwatchResult<Vec<ResolvedAppSpec>> {
-    tokio::task::spawn_blocking(load_desired_apps_blocking)
+    load_app_specs("SELECT json FROM desired_apps ORDER BY name ASC").await
+}
+
+/// Standalone specs live only as long as their process records. They are never
+/// included in the daemon's restore set.
+pub async fn load_standalone_apps() -> ProcwatchResult<Vec<ResolvedAppSpec>> {
+    load_app_specs("SELECT json FROM standalone_apps ORDER BY name ASC").await
+}
+
+async fn load_app_specs(sql: &'static str) -> ProcwatchResult<Vec<ResolvedAppSpec>> {
+    tokio::task::spawn_blocking(move || load_app_specs_blocking(sql))
         .await
         .map_err(|error| ProcwatchError::Process(format!("state store task failed: {error}")))?
 }
@@ -46,7 +56,14 @@ pub async fn save_desired_apps(apps: &[ResolvedAppSpec]) -> ProcwatchResult<()> 
 }
 
 pub async fn upsert_process(process: ManagedProcess) -> ProcwatchResult<()> {
-    tokio::task::spawn_blocking(move || upsert_process_blocking(process))
+    upsert_process_with_spec(process, None).await
+}
+
+pub(crate) async fn upsert_process_with_spec(
+    process: ManagedProcess,
+    standalone: Option<ResolvedAppSpec>,
+) -> ProcwatchResult<()> {
+    tokio::task::spawn_blocking(move || upsert_process_blocking(process, standalone))
         .await
         .map_err(|error| ProcwatchError::Process(format!("state store task failed: {error}")))?
 }
@@ -91,11 +108,9 @@ fn save_processes_blocking(processes: &[ManagedProcess]) -> ProcwatchResult<()> 
     Ok(())
 }
 
-fn load_desired_apps_blocking() -> ProcwatchResult<Vec<ResolvedAppSpec>> {
+fn load_app_specs_blocking(sql: &str) -> ProcwatchResult<Vec<ResolvedAppSpec>> {
     let conn = open_connection()?;
-    let mut stmt = conn
-        .prepare("SELECT json FROM desired_apps ORDER BY name ASC")
-        .map_err(db_error)?;
+    let mut stmt = conn.prepare(sql).map_err(db_error)?;
     let rows = stmt
         .query_map([], |row| row.get::<_, String>(0))
         .map_err(db_error)?;
@@ -125,7 +140,10 @@ fn save_desired_apps_blocking(apps: &[ResolvedAppSpec]) -> ProcwatchResult<()> {
     Ok(())
 }
 
-fn upsert_process_blocking(process: ManagedProcess) -> ProcwatchResult<()> {
+fn upsert_process_blocking(
+    process: ManagedProcess,
+    standalone: Option<ResolvedAppSpec>,
+) -> ProcwatchResult<()> {
     let mut conn = open_connection()?;
     let tx = conn.transaction().map_err(db_error)?;
     {
@@ -133,6 +151,13 @@ fn upsert_process_blocking(process: ManagedProcess) -> ProcwatchResult<()> {
             .prepare("INSERT OR REPLACE INTO processes(name, json) VALUES(?1, ?2)")
             .map_err(db_error)?;
         persist_process(&mut stmt, &process)?;
+    }
+    // REPLACE above deletes the previous row, cascading any old standalone spec.
+    if let Some(app) = standalone {
+        let mut stmt = tx
+            .prepare("INSERT INTO standalone_apps(name, json) VALUES(?1, ?2)")
+            .map_err(db_error)?;
+        persist_desired_app(&mut stmt, &app)?;
     }
     set_schema_version(&tx)?;
     tx.commit().map_err(db_error)?;
@@ -184,6 +209,8 @@ pub(crate) fn open_connection() -> ProcwatchResult<Connection> {
     let mut conn = Connection::open(db_path()).map_err(db_error)?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(db_error)?;
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .map_err(db_error)?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(db_error)?;
     ensure_schema(&conn)?;
@@ -204,6 +231,10 @@ fn ensure_schema(conn: &Connection) -> ProcwatchResult<()> {
         );
         CREATE TABLE IF NOT EXISTS desired_apps (
             name TEXT PRIMARY KEY,
+            json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS standalone_apps (
+            name TEXT PRIMARY KEY REFERENCES processes(name) ON DELETE CASCADE,
             json TEXT NOT NULL
         );
         "#,

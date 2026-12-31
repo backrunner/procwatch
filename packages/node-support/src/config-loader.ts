@@ -24,6 +24,9 @@ async function main(): Promise<void> {
 
   try {
     const loaded = await loadConfig(arg);
+    // Ecosystem files and their imports can log before or after evaluation.
+    // Mark our single JSON record when invoked by the Rust config reader.
+    if (process.env.PROCWATCH_CONFIG_JSON_SEQ === "1") process.stdout.write("\x1e");
     writeJson(loaded);
   } catch (error) {
     fail(error instanceof Error ? error.message : String(error));

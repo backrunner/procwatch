@@ -941,6 +941,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "unicode-width",
  "windows-service",
 ]
 
@@ -950,9 +951,7 @@ version = "0.1.0-beta.1"
 dependencies = [
  "procwatch-core",
  "procwatch-node-support",
- "serde",
  "serde_json",
- "thiserror",
  "toml",
  "yaml_serde",
 ]
@@ -972,6 +971,7 @@ name = "procwatch-logging"
 version = "0.1.0-beta.1"
 dependencies = [
  "procwatch-core",
+ "procwatch-platform",
  "same-file",
  "tokio",
 ]
@@ -984,7 +984,6 @@ dependencies = [
  "procwatch-platform",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "which",
 ]
@@ -995,8 +994,8 @@ version = "0.1.0-beta.1"
 dependencies = [
  "directories",
  "fs2",
+ "rustix",
  "sysinfo",
- "thiserror",
  "tokio",
  "which",
 ]
@@ -1015,7 +1014,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
- "thiserror",
  "tokio",
 ]
 

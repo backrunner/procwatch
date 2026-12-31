@@ -51,12 +51,14 @@ const stopChild = async child => {
 const log = name => { try { return readFileSync(path.join(root, 'logs', name, 'out.log'), 'utf8'); } catch { return ''; } };
 
 try {
-  writeFileSync(path.join(root, 'server.cjs'), "console.log('ready', process.pid); setInterval(() => {}, 1000);\n");
+  writeFileSync(path.join(root, 'server.cjs'), "process.title = 'renamed server'; console.log('ready', process.pid); setInterval(() => {}, 1000);\n");
   const independent = config('independent');
   const replies = await Promise.all(Array.from({ length: 4 }, () => promisify(execFile)(binary, ['--json', 'start', independent], options)));
   const pids = replies.map(reply => parse(reply).started[0].pid);
   assert.equal(new Set(pids).size, 1, 'independent CLI starts must share one PID');
   await wait('standalone ready', () => log('independent').includes('ready'));
+  assert.equal(list()[0].status, 'running', 'a changed process.title must not lose ownership');
+  assert.equal(run('start', independent).started[0].pid, pids[0]);
   assert.equal(log('independent').trim().split('\n').length, 1, 'only one child was spawned');
   await Promise.all([0, 1].map(() => promisify(execFile)(binary, ['--json', 'restart', independent], options)));
   assert.equal(list().length, 1);
@@ -65,6 +67,24 @@ try {
   assert.notEqual(rejected.status, 0);
   assert.equal(list()[0].pid, runningPid, 'failed foreground start must preserve existing record');
   run('stop', 'all');
+
+  if (process.platform !== 'win32') {
+    // The parent quits on SIGTERM. Its child requires escalation to the same
+    // process group even after the group leader no longer exists.
+    writeFileSync(path.join(root, 'tree.cjs'), `
+      require('node:child_process').spawn(process.execPath, ['-e',
+        'process.on("SIGTERM", () => {}); console.log(process.pid); setTimeout(() => process.exit(), 30000);'
+      ], { stdio: 'inherit' });
+    `);
+    run('start', config('tree', { script: 'tree.cjs' }));
+    await wait('child process ready', () => Number(log('tree')) > 1);
+    const descendant = Number(log('tree'));
+    run('stop', 'tree');
+    await wait('SIGTERM-resistant child stopped', () => {
+      const ps = spawnSync('ps', ['-p', String(descendant), '-o', 'stat='], { encoding: 'utf8' });
+      return ps.status === 1 || ps.stdout.trim().startsWith('Z');
+    });
+  }
 
   // Natural exit tests lock release on Windows too, without requiring a console signal.
   writeFileSync(path.join(root, 'finite.cjs'), "console.log('ready'); setInterval(() => { if (require('node:fs').existsSync('exit-foreground')) process.exit(0); }, 100);\n");
@@ -114,6 +134,14 @@ try {
 
   // Configured daemon watch requires no second supervisor.
   run('daemon', 'start', watched);
+  const limited = config('limited', { restart: { autorestart: false, max_restarts: 0 } });
+  const limitedPid = run('start', limited).started[0].pid;
+  const overLimit = spawnSync(binary, ['restart', 'limited'], options);
+  assert.notEqual(overLimit.status, 0);
+  assert.match(overLimit.stderr, /max_restarts=0/);
+  assert.equal(list().find(p => p.name === 'limited' && p.status === 'running')?.pid, limitedPid,
+    'rejecting restart must not kill a healthy app');
+  run('stop', 'limited');
   let before = list().find(p => p.name === 'watched').pid;
   writeFileSync(path.join(root, 'ignored.txt'), 'ignored');
   await delay(1300);

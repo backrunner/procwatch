@@ -17,7 +17,7 @@ pub fn find_config(start: &Path) -> Option<PathBuf> {
     CONFIG_NAMES
         .iter()
         .map(|name| start.join(name))
-        .find(|path| path.exists())
+        .find(|path| path.is_file())
 }
 
 pub fn is_js_config(path: &Path) -> bool {

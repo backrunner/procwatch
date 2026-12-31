@@ -78,8 +78,8 @@ where
 {
     for variable in env_vars {
         if let Some(path) = std::env::var_os(variable).map(PathBuf::from) {
-            if path.exists() {
-                return Ok(path);
+            if path.is_file() {
+                return Ok(std::path::absolute(&path).unwrap_or(path));
             }
             return Err(AssetLookupError::ConfiguredMissing { variable, path });
         }
@@ -89,7 +89,7 @@ where
     searched.extend(fallback_candidates);
 
     for path in &searched {
-        if path.exists() {
+        if path.is_file() {
             return Ok(path.clone());
         }
     }
@@ -138,7 +138,7 @@ fn join_components(mut path: PathBuf, components: &[&str]) -> PathBuf {
 }
 
 fn workspace_root() -> Option<PathBuf> {
-    if !cfg!(debug_assertions) {
+    if !cfg!(any(test, debug_assertions)) {
         return None;
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

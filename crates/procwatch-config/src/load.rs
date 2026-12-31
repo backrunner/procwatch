@@ -51,7 +51,10 @@ fn deserialize_config(value: serde_json::Value) -> ProcwatchResult<ProcwatchConf
         });
     }
 
-    if value.get("apps").is_some() || value.get("procwatch").is_some() {
+    if value.get("apps").is_some()
+        || value.get("procwatch").is_some()
+        || value.get("promon").is_some()
+    {
         return serde_json::from_value(value).map_err(ProcwatchError::Json);
     }
 
@@ -154,17 +157,27 @@ fn json_object_to_string_map(
 
     let mut result = std::collections::BTreeMap::new();
     for (key, value) in map {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            return Err(ProcwatchError::Config(format!(
+                "{field} contains an invalid environment variable name: {key:?}"
+            )));
+        }
         let string = match value {
             serde_json::Value::String(value) => value.clone(),
             serde_json::Value::Bool(value) => value.to_string(),
             serde_json::Value::Number(value) => value.to_string(),
             serde_json::Value::Null => String::new(),
-            other => {
+            _ => {
                 return Err(ProcwatchError::Config(format!(
-                    "{field}.{key} must be a string-compatible scalar, got {other}"
+                    "{field}.{key} must be a string-compatible scalar"
                 )));
             }
         };
+        if string.contains('\0') {
+            return Err(ProcwatchError::Config(format!(
+                "{field}.{key} contains a NUL character"
+            )));
+        }
         result.insert(key.clone(), string);
     }
     Ok(result)
@@ -206,6 +219,22 @@ mod tests {
         assert_eq!(app["env"]["FEATURE"], "true");
         assert!(app.get("env_production").is_none());
         assert!(app.get("env_test").is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_environment_without_printing_its_values() {
+        for env in [
+            serde_json::json!({"": "private"}),
+            serde_json::json!({"BAD=NAME": "private"}),
+            serde_json::json!({"BAD\0NAME": "private"}),
+            serde_json::json!({"VALUE": "private\0"}),
+            serde_json::json!({"VALUE": {"nested": "private"}}),
+        ] {
+            let mut value = serde_json::json!({"name": "api", "env_production": env});
+            let err = apply_env_overlays(&mut value, Some("production")).unwrap_err();
+            assert!(err.to_string().contains("env_production"));
+            assert!(!err.to_string().contains("private"));
+        }
     }
 
     #[test]

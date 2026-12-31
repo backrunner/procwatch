@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::RuntimeCommand;
+use crate::{ExecMode, RuntimeCommand};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -18,9 +18,17 @@ pub struct ManagedProcess {
     pub name: String,
     pub pid: u32,
     pub status: ProcessStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_mode: Option<ExecMode>,
+    /// The requested scale, not a live health check of every worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<usize>,
     pub cwd: PathBuf,
     pub command: RuntimeCommand,
     pub started_at: DateTime<Utc>,
+    /// OS-reported creation time (Unix seconds), independent of process.title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_start_time: Option<u64>,
     pub out_log: PathBuf,
     pub err_log: PathBuf,
     #[serde(default)]
@@ -40,6 +48,8 @@ impl Default for ManagedProcess {
             name: String::new(),
             pid: 0,
             status: ProcessStatus::Unknown,
+            exec_mode: None,
+            instances: None,
             cwd: PathBuf::new(),
             command: RuntimeCommand {
                 program: PathBuf::new(),
@@ -48,6 +58,7 @@ impl Default for ManagedProcess {
                 env: Default::default(),
             },
             started_at: Utc::now(),
+            os_start_time: None,
             out_log: PathBuf::new(),
             err_log: PathBuf::new(),
             restart_count: 0,

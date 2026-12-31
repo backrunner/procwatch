@@ -6,22 +6,24 @@ use procwatch_core::{
     ExecMode, ManagedProcess, ProcessStatus, ProcwatchError, ProcwatchResult, ResolvedAppSpec,
 };
 use procwatch_logging::{ensure_log_paths, spawn_rotating_log_writer};
-use procwatch_node_support::{cluster_control_path, resolve_instances, resolve_runtime_command};
+use procwatch_node_support::{resolve_instances, resolve_runtime_command};
 use procwatch_platform::{
-    force_kill_process_tree, is_process_alive, logs_dir, process_command, terminate_process_tree,
+    force_kill_process_tree, is_process_alive, is_process_tree_alive, logs_dir, process_command,
+    process_start_time, terminate_process_tree,
 };
-use serde::{Deserialize, Serialize};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncRead;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::sleep;
 
 use crate::ownership::lock_operation;
-use crate::{load_processes, remove_process_if_pid, update_process_if_pid, upsert_process};
+use crate::state_store::upsert_process_with_spec;
+use crate::{load_processes, remove_process_if_pid, update_process_if_pid};
+
+mod cluster;
+use cluster::{cluster_control, record_cluster_update, ClusterControlRequest};
 
 mod foreground;
 use foreground::run_app_foreground_inner;
@@ -35,43 +37,16 @@ enum LogCaptureMode {
     PipeRotating,
 }
 
+impl LogCaptureMode {
+    fn standalone_spec(self, app: &ResolvedAppSpec) -> Option<ResolvedAppSpec> {
+        matches!(self, Self::DirectFile).then(|| app.clone())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyRestartReason {
     MemoryLimit { used_bytes: u64, limit_bytes: u64 },
     Scheduled { rule: String },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ClusterControlRequest {
-    Reload,
-    Scale { instances: usize },
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum ClusterControlWireRequest {
-    Reload {
-        token: Option<String>,
-    },
-    Scale {
-        instances: usize,
-        token: Option<String>,
-    },
-}
-
-#[derive(Debug, Deserialize)]
-struct ClusterControlAddress {
-    host: String,
-    port: u16,
-    pid: Option<u32>,
-    token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ClusterControlResponse {
-    ok: bool,
-    error: Option<String>,
 }
 
 impl std::fmt::Display for PolicyRestartReason {
@@ -114,10 +89,7 @@ async fn start_app_with_log_mode_and_restart_count(
     log_mode: LogCaptureMode,
     restart_count_override: Option<u32>,
 ) -> ProcwatchResult<ManagedProcess> {
-    let existing = load_processes()
-        .await?
-        .into_iter()
-        .find(|process| process.name == app.name);
+    let existing = process_by_name(&app.name).await?;
     if let Some(existing) = existing
         .as_ref()
         .filter(|process| is_managed_process_alive(process))
@@ -136,6 +108,7 @@ async fn start_app_with_log_mode_and_restart_count(
     }
 
     let command = resolve_runtime_command(app)?;
+    let instances = resolve_instances(&app.instances)?;
     let log_paths = ensure_log_paths(app, logs_dir())
         .await
         .map_err(ProcwatchError::Io)?;
@@ -175,19 +148,39 @@ async fn start_app_with_log_mode_and_restart_count(
         name: app.name.clone(),
         pid,
         status: ProcessStatus::Running,
+        exec_mode: Some(app.exec_mode),
+        instances: Some(instances),
         cwd: command.cwd.clone(),
         command,
         started_at: Utc::now(),
+        os_start_time: process_start_time(pid),
         out_log: log_paths.out,
         err_log: log_paths.err,
         restart_count,
         ..ManagedProcess::default()
     };
-    upsert_process(process.clone()).await?;
+    register_child(&mut child, &process, log_mode.standalone_spec(app)).await?;
     if record_exit {
         spawn_exit_recorder(app.name.clone(), pid, child);
     }
     Ok(process)
+}
+
+async fn register_child(
+    child: &mut tokio::process::Child,
+    process: &ManagedProcess,
+    standalone: Option<ResolvedAppSpec>,
+) -> ProcwatchResult<()> {
+    if let Err(error) = upsert_process_with_spec(process.clone(), standalone).await {
+        // Dropping a Tokio child detaches it. If registration fails, no later
+        // lifecycle command would be able to find the orphan.
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = force_kill_process_tree(process.pid).await;
+            let _ = child.kill().await;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn validate_restart_policy(app: &ResolvedAppSpec) -> ProcwatchResult<()> {
@@ -681,33 +674,67 @@ fn process_memory_bytes(pid: u32) -> u64 {
 
 pub async fn stop_app(name: &str) -> ProcwatchResult<Option<ManagedProcess>> {
     let guard = lock_operation(name).await?;
-    let stopped = stop_app_unlocked(name).await?;
+    let stopped = process_by_name(name).await?;
+    if let Some(process) = &stopped {
+        stop_process_unlocked(process).await?;
+    }
     guard.release_owner();
     Ok(stopped)
 }
 
-async fn stop_app_unlocked(name: &str) -> ProcwatchResult<Option<ManagedProcess>> {
-    let Some(process) = load_processes()
+async fn process_by_name(name: &str) -> ProcwatchResult<Option<ManagedProcess>> {
+    Ok(load_processes()
         .await?
         .into_iter()
-        .find(|process| process.name == name)
-    else {
-        return Ok(None);
-    };
+        .find(|process| process.name == name))
+}
 
-    if is_managed_process_alive(&process) {
-        terminate_process_tree(process.pid)
-            .await
-            .map_err(ProcwatchError::Io)?;
-        sleep(Duration::from_millis(700)).await;
-        if is_managed_process_alive(&process) {
-            force_kill_process_tree(process.pid)
-                .await
-                .map_err(ProcwatchError::Io)?;
-        }
+async fn stop_process_unlocked(process: &ManagedProcess) -> ProcwatchResult<()> {
+    if is_managed_process_alive(process) {
+        stop_managed_tree(process, None).await?;
     }
     remove_process_if_pid(process.name.clone(), process.pid).await?;
-    Ok(Some(process))
+    Ok(())
+}
+
+async fn stop_managed_tree(
+    process: &ManagedProcess,
+    mut child: Option<&mut tokio::process::Child>,
+) -> ProcwatchResult<()> {
+    let pid = process.pid;
+    if let Some(child) = child.as_mut() {
+        if child.try_wait()?.is_some() {
+            return Ok(());
+        }
+    }
+    terminate_process_tree(pid).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
+    while is_process_tree_alive(pid) && tokio::time::Instant::now() < deadline {
+        sleep(Duration::from_millis(25)).await;
+        if let Some(child) = child.as_mut() {
+            // Foreground mode owns the wait handle. Reap exited leaders before
+            // deciding whether their group needs another signal.
+            child.try_wait()?;
+        }
+    }
+    // Check the process group even when the leader exited before its children.
+    // Never escalate against a PID which the OS has already reassigned.
+    if is_process_tree_alive(pid)
+        && (process_start_time(pid).is_none() || is_managed_process_alive(process))
+    {
+        force_kill_process_tree(pid).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while is_managed_process_alive(process) && tokio::time::Instant::now() < deadline {
+            sleep(Duration::from_millis(25)).await;
+        }
+    }
+    if is_managed_process_alive(process) {
+        return Err(ProcwatchError::Process(format!(
+            "failed to stop {} pid={pid}; process is still running",
+            process.name
+        )));
+    }
+    Ok(())
 }
 
 pub async fn stop_all() -> ProcwatchResult<Vec<ManagedProcess>> {
@@ -728,6 +755,13 @@ fn configure_process_group(_command: &mut Command) {
 }
 
 fn is_managed_process_alive(process: &ManagedProcess) -> bool {
+    if process.pid <= 1 || process.last_exit_at.is_some() {
+        return false;
+    }
+    if let Some(expected) = process.os_start_time {
+        return process_start_time(process.pid) == Some(expected);
+    }
+    // Older state has no creation timestamp. Retain its command-line check.
     if !is_process_alive(process.pid) {
         return false;
     }
@@ -782,11 +816,8 @@ async fn reload_app_with_log_mode_unlocked(
     app: &ResolvedAppSpec,
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
-    if cluster_control(app, ClusterControlRequest::Reload)
-        .await?
-        .is_some()
-    {
-        return managed_process_for_app(app).await;
+    if let Some(applied) = cluster_control(app, ClusterControlRequest::Reload).await? {
+        return record_cluster_update(&applied, log_mode).await;
     }
     restart_app_unlocked(app, log_mode).await
 }
@@ -816,11 +847,8 @@ async fn scale_app_with_log_mode_unlocked(
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
     let instances = resolve_instances(&app.instances)?;
-    if cluster_control(app, ClusterControlRequest::Scale { instances })
-        .await?
-        .is_some()
-    {
-        return managed_process_for_app(app).await;
+    if let Some(applied) = cluster_control(app, ClusterControlRequest::Scale { instances }).await? {
+        return record_cluster_update(&applied, log_mode).await;
     }
     restart_app_unlocked(app, log_mode).await
 }
@@ -841,139 +869,19 @@ async fn restart_app_unlocked(
     app: &ResolvedAppSpec,
     log_mode: LogCaptureMode,
 ) -> ProcwatchResult<ManagedProcess> {
-    let previous = stop_app_unlocked(&app.name).await?;
-    let restart_count = previous
-        .as_ref()
-        .map(|process| process.restart_count.saturating_add(1));
-    start_app_with_log_mode_and_restart_count(app, log_mode, restart_count).await
-}
-
-async fn managed_process_for_app(app: &ResolvedAppSpec) -> ProcwatchResult<ManagedProcess> {
-    let mut process = load_processes()
-        .await?
-        .into_iter()
-        .find(|process| process.name == app.name)
-        .ok_or_else(|| {
-            ProcwatchError::Process(format!("managed process not found: {}", app.name))
-        })?;
-    let command = resolve_runtime_command(app)?;
-    process.cwd = command.cwd.clone();
-    process.command = command;
-    upsert_process(process.clone()).await?;
-    Ok(process)
-}
-
-async fn cluster_control(
-    app: &ResolvedAppSpec,
-    request: ClusterControlRequest,
-) -> ProcwatchResult<Option<ClusterControlResponse>> {
-    if app.exec_mode != ExecMode::Cluster {
-        return Ok(None);
-    }
-
-    let path = cluster_control_path(&app.name);
-    if !path.exists() {
-        return Ok(None);
-    }
-
-    let raw = tokio::fs::read_to_string(&path)
-        .await
-        .map_err(ProcwatchError::Io)?;
-    let address: ClusterControlAddress = match serde_json::from_str(&raw) {
-        Ok(address) => address,
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Ok(None);
+    let restart_count = if let Some(process) = process_by_name(&app.name).await? {
+        let next = process.restart_count.saturating_add(1);
+        // Reject impossible replacements before taking a healthy app offline.
+        if matches!(log_mode, LogCaptureMode::PipeRotating) {
+            validate_restart_count(app, next)?;
         }
-    };
-    if !matches!(address.host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return Err(ProcwatchError::Process(format!(
-            "cluster control address for {} is not loopback: {}",
-            app.name, address.host
-        )));
-    }
-    if let Some(pid) = address.pid {
-        let matches_managed_process = load_processes()
-            .await?
-            .into_iter()
-            .any(|process| process.name == app.name && process.pid == pid);
-        if !matches_managed_process || !is_process_alive(pid) {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Ok(None);
-        }
-    }
-
-    let stream = match timeout(
-        Duration::from_secs(3),
-        TcpStream::connect((address.host.as_str(), address.port)),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        _ => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Ok(None);
-        }
-    };
-
-    let mut reader = BufReader::new(stream);
-    let wire_request = cluster_control_wire_request(request, address.token.clone());
-    let request = format!(
-        "{}\n",
-        serde_json::to_string(&wire_request).map_err(ProcwatchError::Json)?
-    );
-    match timeout(
-        Duration::from_secs(3),
-        reader.get_mut().write_all(request.as_bytes()),
-    )
-    .await
-    {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => return Err(ProcwatchError::Io(error)),
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&path).await;
-            return Ok(None);
-        }
-    }
-
-    let mut line = String::new();
-    let bytes_read = match timeout(Duration::from_secs(55), reader.read_line(&mut line)).await {
-        Ok(Ok(bytes_read)) => bytes_read,
-        Ok(Err(error)) => return Err(ProcwatchError::Io(error)),
-        Err(_) => {
-            return Err(ProcwatchError::Process(format!(
-                "cluster control timed out for {}; the requested operation may still be running",
-                app.name
-            )));
-        }
-    };
-    if bytes_read == 0 {
-        return Err(ProcwatchError::Process(format!(
-            "cluster control closed without response for {}",
-            app.name
-        )));
-    }
-    let response: ClusterControlResponse =
-        serde_json::from_str(&line).map_err(ProcwatchError::Json)?;
-    if response.ok {
-        Ok(Some(response))
+        resolve_runtime_command(app)?;
+        stop_process_unlocked(&process).await?;
+        Some(next)
     } else {
-        Err(ProcwatchError::Process(response.error.unwrap_or_else(
-            || format!("cluster control request failed for {}", app.name),
-        )))
-    }
-}
-
-fn cluster_control_wire_request(
-    request: ClusterControlRequest,
-    token: Option<String>,
-) -> ClusterControlWireRequest {
-    match request {
-        ClusterControlRequest::Reload => ClusterControlWireRequest::Reload { token },
-        ClusterControlRequest::Scale { instances } => {
-            ClusterControlWireRequest::Scale { instances, token }
-        }
-    }
+        None
+    };
+    start_app_with_log_mode_and_restart_count(app, log_mode, restart_count).await
 }
 
 pub async fn list_apps() -> ProcwatchResult<Vec<ManagedProcess>> {
@@ -1023,6 +931,20 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn process_identity_follows_creation_time_and_rejects_reused_pids() {
+        let mut process = test_process();
+        process.pid = std::process::id();
+        let start = process_start_time(process.pid).expect("test process must exist");
+        process.os_start_time = Some(start);
+        assert!(is_managed_process_alive(&process));
+        process.os_start_time = Some(start - 1);
+        assert!(!is_managed_process_alive(&process));
+        process.os_start_time = Some(start);
+        process.last_exit_at = Some(Utc::now());
+        assert!(!is_managed_process_alive(&process));
+    }
 
     #[test]
     fn rejects_zero_and_overflowing_restart_intervals() {

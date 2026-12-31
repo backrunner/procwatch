@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use procwatch_core::{
-    AppSpec, LogPolicy, LogPolicyInput, ProcwatchConfig, ProcwatchDaemonSpec, ProcwatchError,
-    ProcwatchResult, ProcwatchSettings, ResolvedAppSpec, ResolvedConfig,
+    AppSpec, ExecMode, Instances, LogPolicy, LogPolicyInput, ProcwatchConfig, ProcwatchDaemonSpec,
+    ProcwatchError, ProcwatchResult, ProcwatchSettings, ResolvedAppSpec, ResolvedConfig,
 };
 
 pub fn normalize_config(config: ProcwatchConfig, path: &Path) -> ProcwatchResult<ResolvedConfig> {
@@ -13,7 +13,7 @@ pub fn normalize_config(config: ProcwatchConfig, path: &Path) -> ProcwatchResult
         ));
     }
 
-    let procwatch = resolve_procwatch_settings(&config.procwatch, base);
+    let procwatch = resolve_procwatch_settings(&config.procwatch, base)?;
     let default_log = procwatch.log_rotate.clone();
     let apps = config
         .apps
@@ -42,9 +42,30 @@ fn normalize_app(
     if app.name.trim().is_empty() {
         return Err(ProcwatchError::Config("app name is required".to_string()));
     }
-    if app.script.is_none() && app.command.is_none() && app.package_script.is_none() {
+    if matches!(app.name.as_str(), "all" | "." | "..")
+        || app.name.contains(['/', '\\'])
+        || app.name.contains(char::is_control)
+    {
         return Err(ProcwatchError::Config(format!(
-            "app {} requires script, command, or package_script",
+            "invalid app name {:?}: avoid the reserved names all, . and .., path separators and control characters",
+            app.name
+        )));
+    }
+    let targets = [
+        app.script.is_some(),
+        app.command.is_some(),
+        app.package_script.is_some(),
+    ];
+    if targets.into_iter().filter(|present| *present).count() != 1 {
+        return Err(ProcwatchError::Config(format!(
+            "app {} requires exactly one of script, command, or package_script",
+            app.name
+        )));
+    }
+
+    if app.exec_mode == ExecMode::Fork && app.instances != Instances::Count(1) {
+        return Err(ProcwatchError::Config(format!(
+            "app {} runs in fork mode and requires instances: 1. Use cluster mode for multiple workers",
             app.name
         )));
     }
@@ -80,7 +101,22 @@ fn normalize_app(
     })
 }
 
-fn resolve_procwatch_settings(settings: &ProcwatchSettings, base: &Path) -> ProcwatchSettings {
+fn resolve_procwatch_settings(
+    settings: &ProcwatchSettings,
+    base: &Path,
+) -> ProcwatchResult<ProcwatchSettings> {
+    // Both paths are exported as environment variables only after validation.
+    // A NUL in either value would otherwise panic inside std::env::set_var.
+    for (key, value) in [("home", &settings.home), ("node_path", &settings.node_path)] {
+        if value
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().as_encoded_bytes().contains(&0))
+        {
+            return Err(ProcwatchError::Config(format!(
+                "procwatch.{key} contains a NUL character"
+            )));
+        }
+    }
     let home = settings.home.as_ref().map(|path| absolutize(base, path));
     let node_path = settings
         .node_path
@@ -96,12 +132,12 @@ fn resolve_procwatch_settings(settings: &ProcwatchSettings, base: &Path) -> Proc
             .map(|path| absolutize(base, path)),
     };
 
-    ProcwatchSettings {
+    Ok(ProcwatchSettings {
         home,
         node_path,
         daemon,
         log_rotate: settings.log_rotate.clone(),
-    }
+    })
 }
 
 fn merge_log_policy(defaults: &LogPolicy, app: LogPolicyInput) -> LogPolicy {
@@ -139,6 +175,15 @@ pub fn selected_env() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_nul_in_exported_settings_before_applying_them() {
+        for key in ["home", "node_path"] {
+            let settings = serde_json::from_value(serde_json::json!({key: "bad\0path"})).unwrap();
+            let err = resolve_procwatch_settings(&settings, Path::new(".")).unwrap_err();
+            assert!(err.to_string().contains(key), "{err}");
+        }
+    }
 
     #[test]
     fn explicit_default_and_zero_retention_override_global_policy() {
@@ -186,6 +231,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("duplicate app name: api"));
+    }
+
+    #[test]
+    fn rejects_reserved_selectors_and_path_like_names() {
+        for name in ["all", ".", "..", "api/web", r"api\web", "api\nweb"] {
+            let app = AppSpec {
+                name: name.into(),
+                script: Some("server.js".into()),
+                ..AppSpec::default()
+            };
+            let err = normalize_app(app, Path::new("."), &LogPolicy::default()).unwrap_err();
+            assert!(err.to_string().contains("app name"), "{name:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_ambiguous_launch_targets() {
+        for other in [
+            serde_json::json!({"command": "node"}),
+            serde_json::json!({"package_script": "start"}),
+        ] {
+            let mut input = serde_json::json!({"name": "api", "script": "server.js"});
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(other.as_object().unwrap().clone());
+            let app = serde_json::from_value(input).unwrap();
+            let err = normalize_app(app, Path::new("."), &LogPolicy::default()).unwrap_err();
+            assert!(err.to_string().contains("exactly one"), "{err}");
+        }
+    }
+
+    #[test]
+    fn refuses_worker_counts_that_fork_mode_would_ignore() {
+        for instances in [Instances::Count(2), Instances::Max("max".into())] {
+            let mut app = AppSpec {
+                name: "api".into(),
+                script: Some("server.js".into()),
+                instances,
+                ..AppSpec::default()
+            };
+            let err =
+                normalize_app(app.clone(), Path::new("."), &LogPolicy::default()).unwrap_err();
+            assert!(err.to_string().contains("cluster mode"), "{err}");
+            app.exec_mode = ExecMode::Cluster;
+            normalize_app(app, Path::new("."), &LogPolicy::default()).unwrap();
+        }
     }
 
     #[test]

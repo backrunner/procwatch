@@ -28,8 +28,31 @@ function workerEnv(index) {
   return { ...process.env, ...(worker.env || {}), PROCWATCH_WORKER_ID: String(index) };
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+// Some background workers never open a server or send a readiness message.
+// Preserve their grace period, but never treat an early exit as readiness.
+function waitForStartup(item, { graceMs = 1000, requireReady = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const done = (error) => {
+      clearTimeout(timer);
+      item.off("listening", ready);
+      item.off("message", message);
+      item.off("exit", failed);
+      item.off("error", failed);
+      if (error) reject(error);
+      else resolve();
+    };
+    const ready = () => done();
+    const message = (value) => { if (value === "ready") ready(); };
+    const failed = () => done(new Error("cluster worker exited before becoming ready"));
+    const timer = setTimeout(() => {
+      if (requireReady) done(new Error("cluster worker timed out before becoming ready"));
+      else ready();
+    }, requireReady ? 5000 : graceMs);
+    item.once("listening", ready);
+    item.on("message", message);
+    item.once("exit", failed);
+    item.once("error", failed);
+  });
 }
 
 function cleanupControlFile() {
@@ -44,6 +67,7 @@ function startControlServer(handler) {
   cleanupControlFile();
 
   controlServer = net.createServer((socket) => {
+    socket.on("error", () => socket.destroy());
     let buffer = "";
     socket.setEncoding("utf8");
     socket.on("data", (chunk) => {
@@ -60,7 +84,9 @@ function startControlServer(handler) {
   controlServer.listen(0, "127.0.0.1", () => {
     const address = controlServer.address();
     const tempPath = `${spec.controlPath}.${process.pid}.tmp`;
-    writeFileSync(tempPath, JSON.stringify({ host: address.address, port: address.port, pid: process.pid, token: controlToken }));
+    writeFileSync(tempPath, JSON.stringify({
+      host: address.address, port: address.port, pid: process.pid, token: controlToken
+    }), { mode: 0o600 });
     renameSync(tempPath, spec.controlPath);
   });
 
@@ -100,6 +126,7 @@ function installShutdown(handler) {
 if ((worker.interpreter || "node") === "node") {
   if (cluster.isPrimary) {
     const workerIndexes = new Map();
+    const signalledReady = new WeakSet();
     let nextIndex = 0;
 
     cluster.setupPrimary({
@@ -116,6 +143,8 @@ if ((worker.interpreter || "node") === "node") {
     function forkWorker(index = nextIndex++) {
       const item = cluster.fork(workerEnv(index));
       workerIndexes.set(item.id, index);
+      item.once("listening", () => signalledReady.add(item));
+      item.on("message", (value) => { if (value === "ready") signalledReady.add(item); });
       return item;
     }
 
@@ -125,15 +154,6 @@ if ((worker.interpreter || "node") === "node") {
       setTimeout(() => {
         if (!item.isDead()) item.kill("SIGTERM");
       }, 5000).unref();
-    }
-
-    function waitWorkerReady(item) {
-      return new Promise((resolve) => {
-        const done = () => resolve();
-        item.once("listening", done);
-        item.once("message", (message) => { if (message === "ready") done(); });
-        setTimeout(done, 1000).unref();
-      });
     }
 
     function waitWorkerExit(item) {
@@ -151,7 +171,7 @@ if ((worker.interpreter || "node") === "node") {
       targetInstances = Math.max(1, Number(count || 1));
       const pending = [];
       while (activeWorkers().length < targetInstances) {
-        pending.push(waitWorkerReady(forkWorker()));
+        pending.push(waitForStartup(forkWorker()));
       }
       if (pending.length > 0) {
         await Promise.all(pending);
@@ -170,7 +190,12 @@ if ((worker.interpreter || "node") === "node") {
       for (const item of current) {
         const index = workerIndexes.get(item.id) ?? nextIndex++;
         const replacement = forkWorker(index);
-        await waitWorkerReady(replacement);
+        try {
+          await waitForStartup(replacement, { requireReady: signalledReady.has(item) });
+        } catch (error) {
+          if (!replacement.isDead()) replacement.process.kill("SIGKILL");
+          throw error;
+        }
         stopWorker(item);
         await waitWorkerExit(item);
       }
@@ -203,7 +228,7 @@ if ((worker.interpreter || "node") === "node") {
   let nextIndex = 0;
 
   function start(index = nextIndex++) {
-    const child = spawn(worker.interpreter, [...(worker.interpreterArgs || []), worker.script, ...(worker.args || [])], {
+    const child = spawn(worker.interpreter, [...(worker.nodeArgs || []), ...(worker.interpreterArgs || []), worker.script, ...(worker.args || [])], {
       cwd: worker.cwd,
       env: workerEnv(index),
       stdio: "inherit"
@@ -253,8 +278,8 @@ if ((worker.interpreter || "node") === "node") {
   async function reloadWorkers() {
     const current = [...children];
     for (const child of current) {
-      start(child.procwatchIndex);
-      await delay(100);
+      const replacement = start(child.procwatchIndex);
+      await waitForStartup(replacement, { graceMs: 100 });
       stopChild(child);
       await waitChildExit(child);
     }
