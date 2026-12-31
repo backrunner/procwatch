@@ -1,8 +1,9 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { chmod, mkdtemp, rename, rm } from "node:fs/promises";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { chmod, copyFile, mkdtemp, rename, rm } from "node:fs/promises";
 import { get } from "node:https";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 
@@ -47,10 +48,7 @@ export async function downloadBinary(options: DownloadBinaryOptions): Promise<st
     extractArchive(archivePath, tempDir);
 
     const extracted = findExtractedBinary(tempDir);
-    await rename(extracted, binaryPath);
-    if (process.platform !== "win32") {
-      await chmod(binaryPath, 0o755);
-    }
+    await installBinary(extracted, binaryPath);
     return binaryPath;
   } finally {
     await rm(tempDir, { recursive: true, force: true });
@@ -61,7 +59,7 @@ function extractArchive(archivePath: string, outputDir: string): void {
   if (process.platform === "win32") {
     const result = spawnSync(
       "powershell",
-      ["-NoProfile", "-Command", `Expand-Archive -Force '${archivePath}' '${outputDir}'`],
+      ["-NoProfile", "-Command", `Expand-Archive -Force -LiteralPath '${archivePath.replaceAll("'", "''")}' -DestinationPath '${outputDir.replaceAll("'", "''")}'`],
       { stdio: "inherit" }
     );
     if (result.status !== 0) {
@@ -87,17 +85,16 @@ function download(url: string, dest: string): Promise<void> {
         response.statusCode < 400 &&
         response.headers.location
       ) {
-        download(response.headers.location, dest).then(resolve, reject);
+        response.resume();
+        download(new URL(response.headers.location, url).href, dest).then(resolve, reject);
         return;
       }
       if (response.statusCode !== 200) {
+        response.resume();
         reject(new Error(`download failed ${response.statusCode}: ${url}`));
         return;
       }
-      const file = createWriteStream(dest);
-      response.pipe(file);
-      file.on("finish", () => file.close(() => resolve()));
-      file.on("error", reject);
+      pipeline(response, createWriteStream(dest)).then(resolve, reject);
     }).on("error", reject);
   });
 }
@@ -128,9 +125,26 @@ async function verifyChecksum(
 function findExtractedBinary(root: string): string {
   const file = binaryName();
   const candidates = [path.join(root, file), path.join(root, "bin", file)];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    candidates.push(path.join(root, entry.name, file));
+    candidates.push(path.join(root, entry.name, "bin", file));
+  }
   const found = candidates.find(existsSync);
   if (!found) {
     throw new Error("Procwatch binary missing from release archive");
   }
   return found;
+}
+
+async function installBinary(source: string, destination: string): Promise<void> {
+  const staging = await mkdtemp(path.join(path.dirname(destination), ".install-"));
+  try {
+    const candidate = path.join(staging, path.basename(destination));
+    await copyFile(source, candidate);
+    if (process.platform !== "win32") await chmod(candidate, 0o755);
+    await rename(candidate, destination);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
 }

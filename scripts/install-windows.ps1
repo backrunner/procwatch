@@ -1,6 +1,7 @@
 param(
   [string]$Version = "",
   [string]$InstallDir = "",
+  [string]$LibDir = "",
   [string]$Repository = ""
 )
 
@@ -26,6 +27,12 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 }
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
   $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Procwatch"
+}
+if ([string]::IsNullOrWhiteSpace($LibDir)) {
+  $LibDir = $env:PROCWATCH_LIB_DIR
+}
+if ([string]::IsNullOrWhiteSpace($LibDir)) {
+  $LibDir = Join-Path $InstallDir "lib\procwatch"
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
@@ -93,6 +100,21 @@ try {
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $Destination = Join-Path $InstallDir "procwatch.exe"
   Copy-Item -Force $Binary $Destination
+
+  $AssetCandidates = @(
+    (Join-Path $ExtractDir "procwatch-v$Version-$Target\lib\procwatch"),
+    (Join-Path $ExtractDir "lib\procwatch")
+  )
+  $AssetRoot = $AssetCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not [string]::IsNullOrWhiteSpace($AssetRoot)) {
+    New-Item -ItemType Directory -Path $LibDir -Force | Out-Null
+    Remove-Item -Recurse -Force (Join-Path $LibDir "node-support") -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force (Join-Path $LibDir "cluster-shim") -ErrorAction SilentlyContinue
+    Copy-Item -Recurse -Force (Join-Path $AssetRoot "*") $LibDir
+    Write-Host "Installed Procwatch runtime assets to $LibDir"
+  } else {
+    Write-Warning "Runtime assets were not found in $ArchiveName; JavaScript config loading and cluster mode may require PROCWATCH_NODE_SUPPORT_LOADER and PROCWATCH_CLUSTER_SHIM."
+  }
 
   if ($env:PROCWATCH_SKIP_PATH -ne "1") {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

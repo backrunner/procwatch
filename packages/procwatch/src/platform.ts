@@ -13,11 +13,17 @@ export function targetTriple(
   platform = process.platform,
   arch = process.arch
 ): string {
-  const normalizedArch = arch === "arm64" ? "aarch64" : "x86_64";
+  const normalizedArch = normalizeArch(arch);
   if (platform === "darwin") return `${normalizedArch}-apple-darwin`;
   if (platform === "linux") return `${normalizedArch}-unknown-linux-gnu`;
-  if (platform === "win32") return `${normalizedArch}-pc-windows-msvc`;
+  if (platform === "win32" && normalizedArch === "x86_64") return `${normalizedArch}-pc-windows-msvc`;
   throw new Error(`unsupported platform: ${platform}/${arch}`);
+}
+
+function normalizeArch(arch: string): string {
+  if (arch === "arm64") return "aarch64";
+  if (arch === "x64") return "x86_64";
+  throw new Error(`unsupported architecture: ${arch}`);
 }
 
 export function cacheRoot(env = process.env): string {
@@ -37,6 +43,6 @@ export function cacheRoot(env = process.env): string {
 }
 
 export function archiveFileName(version: string, triple = targetTriple()): string {
-  const ext = process.platform === "win32" ? "zip" : "tar.gz";
+  const ext = triple.includes("windows") ? "zip" : "tar.gz";
   return `procwatch-v${version}-${triple}.${ext}`;
 }

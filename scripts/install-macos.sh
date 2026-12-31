@@ -4,6 +4,8 @@ set -eu
 REPO="${PROCWATCH_GITHUB_REPOSITORY:-backrunner/procwatch}"
 VERSION="${PROCWATCH_VERSION:-${PROCWATCH_RELEASE_VERSION:-}}"
 INSTALL_DIR="${PROCWATCH_INSTALL_DIR:-"$HOME/.local/bin"}"
+INSTALL_PREFIX="$(dirname "$INSTALL_DIR")"
+LIB_DIR="${PROCWATCH_LIB_DIR:-"$INSTALL_PREFIX/lib/procwatch"}"
 
 require_command() {
   if ! command -v "$1" >/dev/null 2>&1; then
@@ -94,6 +96,22 @@ fi
 mkdir -p "$INSTALL_DIR"
 cp "$BINARY" "$INSTALL_DIR/procwatch"
 chmod 0755 "$INSTALL_DIR/procwatch"
+
+ASSET_ROOT=""
+if [ -d "$EXTRACT_DIR/procwatch-v$VERSION-$TARGET/lib/procwatch" ]; then
+  ASSET_ROOT="$EXTRACT_DIR/procwatch-v$VERSION-$TARGET/lib/procwatch"
+elif [ -d "$EXTRACT_DIR/lib/procwatch" ]; then
+  ASSET_ROOT="$EXTRACT_DIR/lib/procwatch"
+fi
+
+if [ -n "$ASSET_ROOT" ]; then
+  mkdir -p "$LIB_DIR"
+  rm -rf "$LIB_DIR/node-support" "$LIB_DIR/cluster-shim"
+  cp -R "$ASSET_ROOT/." "$LIB_DIR/"
+  echo "Installed Procwatch runtime assets to $LIB_DIR"
+else
+  echo "Warning: runtime assets were not found in $ARCHIVE_NAME; JavaScript config loading and cluster mode may require PROCWATCH_NODE_SUPPORT_LOADER and PROCWATCH_CLUSTER_SHIM." >&2
+fi
 
 echo "Installed Procwatch to $INSTALL_DIR/procwatch"
 case ":$PATH:" in

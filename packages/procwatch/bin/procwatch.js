@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { chmod, mkdtemp, rename, rm } from "node:fs/promises";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { chmod, copyFile, mkdtemp, rename, rm } from "node:fs/promises";
 import { get } from "node:https";
+import { pipeline } from "node:stream/promises";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -24,7 +25,9 @@ const clusterShim = resolveAsset(
   path.join(repoRoot, "packages", "cluster-shim", "dist", "index.js")
 );
 
-const binary = existsSync(localBinary) ? localBinary : await ensureReleaseBinary(releaseVersion);
+const isWorkspace = existsSync(path.join(repoRoot, "Cargo.toml")) && existsSync(path.join(repoRoot, "crates", "procwatch-cli", "Cargo.toml"));
+const forceRelease = process.env.PROCWATCH_RELEASE_VERSION || process.env.PROMON_RELEASE_VERSION;
+const binary = isWorkspace && !forceRelease && existsSync(localBinary) ? localBinary : await ensureReleaseBinary(releaseVersion);
 const result = spawnSync(binary, process.argv.slice(2), {
   stdio: "inherit",
   env: {
@@ -53,22 +56,24 @@ async function ensureReleaseBinary(version) {
   const base = `https://github.com/${repo}/releases/download/v${version}`;
   const tmp = await mkdtemp(path.join(tmpdir(), "procwatch-download-"));
   const archive = path.join(tmp, archiveName);
-  await download(`${base}/${archiveName}`, archive);
-  await verifyChecksum(`${base}/procwatch-v${version}-checksums.txt`, archiveName, archive);
+  try {
+    await download(`${base}/${archiveName}`, archive);
+    await verifyChecksum(`${base}/procwatch-v${version}-checksums.txt`, archiveName, archive);
 
-  if (process.platform === "win32") {
-    const unzip = spawnSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Force '${archive}' '${tmp}'`], { stdio: "inherit" });
-    if (unzip.status !== 0) throw new Error("failed to extract Procwatch archive");
-  } else {
-    const tar = spawnSync("tar", ["-xzf", archive, "-C", tmp], { stdio: "inherit" });
-    if (tar.status !== 0) throw new Error("failed to extract Procwatch archive");
+    if (process.platform === "win32") {
+      const unzip = spawnSync("powershell", ["-NoProfile", "-Command", `Expand-Archive -Force -LiteralPath '${archive.replaceAll("'", "''")}' -DestinationPath '${tmp.replaceAll("'", "''")}'`], { stdio: "inherit" });
+      if (unzip.status !== 0) throw new Error("failed to extract Procwatch archive");
+    } else {
+      const tar = spawnSync("tar", ["-xzf", archive, "-C", tmp], { stdio: "inherit" });
+      if (tar.status !== 0) throw new Error("failed to extract Procwatch archive");
+    }
+
+    const extracted = findExtractedBinary(tmp);
+    await installBinary(extracted, binary);
+    return binary;
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
   }
-
-  const extracted = findExtractedBinary(tmp);
-  await rename(extracted, binary);
-  if (process.platform !== "win32") await chmod(binary, 0o755);
-  await rm(tmp, { recursive: true, force: true });
-  return binary;
 }
 
 function requestedChannel(version) {
@@ -95,11 +100,17 @@ function releaseChannel(version) {
 }
 
 function targetTriple() {
-  const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
+  const arch = normalizeArch(process.arch);
   if (process.platform === "darwin") return `${arch}-apple-darwin`;
   if (process.platform === "linux") return `${arch}-unknown-linux-gnu`;
-  if (process.platform === "win32") return `${arch}-pc-windows-msvc`;
+  if (process.platform === "win32" && arch === "x86_64") return `${arch}-pc-windows-msvc`;
   throw new Error(`unsupported platform: ${process.platform}/${process.arch}`);
+}
+
+function normalizeArch(arch) {
+  if (arch === "arm64") return "aarch64";
+  if (arch === "x64") return "x86_64";
+  throw new Error(`unsupported architecture: ${arch}`);
 }
 
 function cacheRoot() {
@@ -120,17 +131,16 @@ function download(url, dest) {
   return new Promise((resolve, reject) => {
     get(url, (response) => {
       if (response.statusCode && response.statusCode >= 300 && response.statusCode < 400 && response.headers.location) {
-        download(response.headers.location, dest).then(resolve, reject);
+        response.resume();
+        download(new URL(response.headers.location, url).href, dest).then(resolve, reject);
         return;
       }
       if (response.statusCode !== 200) {
+        response.resume();
         reject(new Error(`download failed ${response.statusCode}: ${url}`));
         return;
       }
-      const file = createWriteStream(dest);
-      response.pipe(file);
-      file.on("finish", () => file.close(resolve));
-      file.on("error", reject);
+      pipeline(response, createWriteStream(dest)).then(resolve, reject);
     }).on("error", reject);
   });
 }
@@ -148,11 +158,29 @@ async function verifyChecksum(url, archiveName, archive) {
 }
 
 function findExtractedBinary(root) {
+  const file = process.platform === "win32" ? "procwatch.exe" : "procwatch";
   const candidates = [
-    path.join(root, process.platform === "win32" ? "procwatch.exe" : "procwatch"),
-    path.join(root, "bin", process.platform === "win32" ? "procwatch.exe" : "procwatch")
+    path.join(root, file),
+    path.join(root, "bin", file)
   ];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    candidates.push(path.join(root, entry.name, file));
+    candidates.push(path.join(root, entry.name, "bin", file));
+  }
   const found = candidates.find(existsSync);
   if (!found) throw new Error("Procwatch binary missing from release archive");
   return found;
+}
+
+async function installBinary(source, destination) {
+  const staging = await mkdtemp(path.join(path.dirname(destination), ".install-"));
+  try {
+    const candidate = path.join(staging, path.basename(destination));
+    await copyFile(source, candidate);
+    if (process.platform !== "win32") await chmod(candidate, 0o755);
+    await rename(candidate, destination);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
 }

@@ -5,43 +5,28 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-          - os: macos-13
-            target: x86_64-apple-darwin
-            archive: tar.gz
-          - os: macos-14
-            target: aarch64-apple-darwin
-            archive: tar.gz
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: zip
-    runs-on: ${{ matrix.os }}
+  preflight:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - run: cargo test --workspace
-      - run: cargo build --release -p procwatch-cli --target ${{ matrix.target }}
-      - shell: bash
-        run: scripts/build-release.sh "${GITHUB_REF_NAME#v}" "${{ matrix.target }}" "${{ matrix.archive }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: procwatch-${{ matrix.target }}
-          path: dist/*
+      - run: node scripts/check-release.mjs "$GITHUB_REF_NAME"
+
+  build:
+    needs: preflight
+    uses: ./.github/workflows/build.yml
+    with:
+      tag: ${{ github.ref_name }}
 
   publish:
     needs: build
@@ -49,18 +34,22 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
+          pattern: procwatch-*
+          merge-multiple: true
       - run: |
           mkdir -p dist
-          find artifacts -type f -maxdepth 3 -exec cp {} dist/ \;
+          find artifacts -maxdepth 3 -type f -exec cp {} dist/ \;
           cd dist
           sha256sum procwatch-v*.tar.gz procwatch-v*.zip > "procwatch-${GITHUB_REF_NAME}-checksums.txt"
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           prerelease: ${{ contains(github.ref_name, '-alpha.') || contains(github.ref_name, '-beta.') }}
           files: dist/*
+          fail_on_unmatched_files: true
 
   publish-npm:
     needs: publish
@@ -69,14 +58,18 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: "https://registry.npmjs.org"
-          package-manager-cache: false
       - run: npm --prefix packages/node-support ci
       - run: npm --prefix packages/node-support run build
+      - run: node scripts/check-release.mjs "$GITHUB_REF_NAME"
+      - name: Verify published archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-published-release.mjs
       - run: |
           if [[ "$GITHUB_REF_NAME" == *"-alpha."* ]]; then
             echo "NPM_TAG=alpha" >> "$GITHUB_ENV"
@@ -87,3 +80,50 @@ jobs:
           fi
       - run: npm publish --provenance --tag "$NPM_TAG"
         working-directory: packages/procwatch
+
+  update-homebrew:
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Generate Homebrew formula
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" -o "$tmp/source.tar.gz"
+          source_sha="$(sha256sum "$tmp/source.tar.gz" | awk '{ print $1 }')"
+          rm -rf "$tmp"
+          mkdir -p Formula
+          scripts/generate-homebrew-formula.sh "$version" "$source_sha" > Formula/procwatch.rb
+
+      - uses: actions/upload-artifact@v8
+        with:
+          name: homebrew-formula
+          path: Formula/procwatch.rb
+
+      - name: Push Homebrew formula to personal tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'backrunner/homebrew-tap' }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::warning title=Homebrew tap push skipped::Set HOMEBREW_TAP_TOKEN secret to auto-update ${TAP_REPO}. Formula uploaded as artifact."
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp Formula/procwatch.rb tap-repo/Formula/procwatch.rb
+          cd tap-repo
+          if git diff --quiet -- Formula/procwatch.rb && [ -z "$(git ls-files --others --exclude-standard Formula/procwatch.rb)" ]; then
+            exit 0
+          fi
+          git config user.name "BackRunner"
+          git config user.email "dev@backrunner.top"
+          git config commit.gpgsign false
+          git add Formula/procwatch.rb
+          git commit -m "chore(procwatch): update formula for v${version}"
+          git push origin HEAD

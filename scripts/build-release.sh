@@ -16,6 +16,23 @@ else
 fi
 cp LICENSE README.md "$dist/$name/"
 
+asset_root="$dist/$name/lib/procwatch"
+mkdir -p "$asset_root/node-support" "$asset_root/cluster-shim"
+for asset in config-loader.js package-json.js protocol.js; do
+  source="packages/node-support/dist/$asset"
+  if [[ ! -f "$source" ]]; then
+    echo "missing runtime asset: $source" >&2
+    exit 1
+  fi
+  cp "$source" "$asset_root/node-support/"
+done
+cluster_shim="packages/cluster-shim/dist/index.js"
+if [[ ! -f "$cluster_shim" ]]; then
+  echo "missing runtime asset: $cluster_shim" >&2
+  exit 1
+fi
+cp "$cluster_shim" "$asset_root/cluster-shim/"
+
 if [[ "$archive" == "zip" ]]; then
   if command -v zip >/dev/null 2>&1; then
     (cd "$dist" && zip -r "${name}.zip" "$name")
@@ -26,4 +43,4 @@ if [[ "$archive" == "zip" ]]; then
 else
   (cd "$dist" && tar -czf "${name}.tar.gz" "$name")
 fi
-rm -rf "$dist/$name"
+rm -rf "${dist:?}/${name:?}"

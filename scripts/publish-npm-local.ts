@@ -31,6 +31,8 @@ const options = parseArgs(process.argv.slice(2));
 
 const expectedAssets = [
   `procwatch-v${packageJson.version}-aarch64-apple-darwin.tar.gz`,
+  `procwatch-v${packageJson.version}-aarch64-unknown-linux-gnu.tar.gz`,
+  `procwatch-v${packageJson.version}-x86_64-apple-darwin.tar.gz`,
   `procwatch-v${packageJson.version}-x86_64-unknown-linux-gnu.tar.gz`,
   `procwatch-v${packageJson.version}-x86_64-pc-windows-msvc.zip`,
   `procwatch-v${packageJson.version}-checksums.txt`

@@ -1,4 +1,5 @@
 /target/
+/dist/
 /node_modules/
 /.procwatch/
 /.DS_Store

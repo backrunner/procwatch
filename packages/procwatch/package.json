@@ -21,5 +21,8 @@
     "install": "node scripts/install.js",
     "test": "node scripts/sync-assets.mjs && node bin/procwatch.js --version"
   },
-  "type": "module"
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  }
 }

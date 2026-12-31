@@ -4,10 +4,25 @@ Procwatch is a Rust-first Node.js process manager for JavaScript and TypeScript 
 
 ## Quick Install
 
+Node.js 24 or newer is required. Release binaries cover Windows x64, macOS x64/ARM64, and Linux x64/ARM64 with glibc 2.35 or newer (for example Ubuntu 22.04). Windows ARM64 and musl-based Linux distributions are not release targets yet.
+
 macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/backrunner/procwatch/main/scripts/install-macos.sh | sh
+```
+
+Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/backrunner/procwatch/main/scripts/install-linux.sh | sh
+```
+
+Homebrew:
+
+```sh
+brew tap backrunner/tap
+brew install backrunner/tap/procwatch
 ```
 
 Windows PowerShell:
@@ -16,10 +31,14 @@ Windows PowerShell:
 irm https://raw.githubusercontent.com/backrunner/procwatch/main/scripts/install-windows.ps1 | iex
 ```
 
-The scripts install the latest stable GitHub Release, verify the release checksum, and place `procwatch` in a user-level executable directory. To install a specific prerelease, pass or export a version:
+The scripts install the latest stable GitHub Release, verify the release checksum, and place `procwatch` plus its runtime assets in user-level directories. To install a specific prerelease, pass or export a version:
 
 ```sh
 PROCWATCH_VERSION=0.1.0-beta.1 sh scripts/install-macos.sh
+```
+
+```sh
+PROCWATCH_VERSION=0.1.0-beta.1 sh scripts/install-linux.sh
 ```
 
 ```powershell
@@ -43,7 +62,7 @@ Requirements:
 - npm for building `packages/node-support`.
 
 ```sh
-npm --prefix packages/node-support install
+npm --prefix packages/node-support ci
 npm --prefix packages/node-support run build
 cargo build -p procwatch-cli
 target/debug/procwatch --version
@@ -58,6 +77,8 @@ procwatch --version
 ```
 
 When this repository has a local `target/debug/procwatch`, `packages/procwatch/bin/procwatch.js` runs that development binary before falling back to downloaded release binaries.
+
+Setting `PROCWATCH_RELEASE_VERSION` forces the wrapper to use the corresponding release binary, including when a development build exists.
 
 ## Configuration
 
@@ -120,7 +141,7 @@ procwatch start ecosystem.config.json
 procwatch start examples/basic/server.js
 ```
 
-Run in the foreground and stop cleanly with `Ctrl+C`:
+Run in the foreground and stop cleanly with `Ctrl+C`. This session owns its apps; competing local lifecycle commands report a conflict until the session exits:
 
 ```sh
 procwatch start --wait ecosystem.config.json
@@ -153,6 +174,8 @@ Watch local files and restart or reload on change:
 procwatch watch ecosystem.config.json --interval-ms 500
 ```
 
+Apps with `watch` enabled are monitored automatically by a daemon/service or `start --wait`. If a daemon is already running, `watch` enables monitoring there and returns; otherwise it runs a foreground session and stops its apps on Ctrl+C.
+
 ## Daemon And Services
 
 Run Procwatch as a user/session daemon:
@@ -182,6 +205,8 @@ Service backends:
 - Linux: user systemd service at `~/.config/systemd/user/procwatch.service`.
 - Windows: Windows SCM service named `Procwatch`.
 
+Service installation saves Node/PATH, npm runtime asset locations, selected environment, and the absolute Procwatch home for startup. Reinstall the service after moving or upgrading that runtime installation. See [`docs/service.md`](docs/service.md) for account requirements and verification limits.
+
 See [`docs/service.md`](docs/service.md) for platform details and generated metadata paths.
 
 ## Implemented Surface
@@ -201,6 +226,8 @@ See [`docs/service.md`](docs/service.md) for platform details and generated meta
 - Stale process pruning.
 
 ## Development Checks
+
+Pushes and pull requests use the same five-target build workflow as tagged releases. Each target runs Rust checks, Node tests, a release build, archive lifecycle tests, and a packed npm download/checksum test. CI artifacts are available without creating a release. Tags must match the Rust and Node package versions before publishing.
 
 ```sh
 cargo fmt --check
