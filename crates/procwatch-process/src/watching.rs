@@ -1,6 +1,7 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use procwatch_core::{ProcwatchError, ProcwatchResult, ResolvedAppSpec};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 type Snapshot = std::collections::BTreeMap<PathBuf, (SystemTime, u64)>;
@@ -60,12 +61,16 @@ const DEFAULT_WATCH_IGNORES: &[&str] = &[
 struct WatchMatcher {
     include: Option<GlobSet>,
     ignore: GlobSet,
-    runtime_paths: Vec<PathBuf>,
+    runtime_homes: Vec<PathBuf>,
 }
 
 fn snapshot_app(app: &ResolvedAppSpec) -> ProcwatchResult<Snapshot> {
+    snapshot_with_home(app, &procwatch_platform::procwatch_home())
+}
+
+fn snapshot_with_home(app: &ResolvedAppSpec, home: &Path) -> ProcwatchResult<Snapshot> {
     let mut snapshot = std::collections::BTreeMap::new();
-    let matcher = watch_matcher(app)?;
+    let matcher = watch_matcher(app, home)?;
     for root in watch_roots(app) {
         if !root.exists() {
             continue;
@@ -153,7 +158,12 @@ fn collect_snapshot_file(
     matcher: &WatchMatcher,
     snapshot: &mut Snapshot,
 ) -> ProcwatchResult<()> {
-    if watch_ignored(base, path, matcher) || !watch_included(base, path, matcher) {
+    if !watch_included(base, path, matcher)
+        || matcher
+            .runtime_homes
+            .iter()
+            .any(|home| path.strip_prefix(home).is_ok_and(is_runtime_file))
+    {
         return Ok(());
     }
     let relative = path.strip_prefix(base).unwrap_or(path).to_path_buf();
@@ -178,7 +188,7 @@ fn watch_roots(app: &ResolvedAppSpec) -> Vec<PathBuf> {
         .collect()
 }
 
-fn watch_matcher(app: &ResolvedAppSpec) -> ProcwatchResult<WatchMatcher> {
+fn watch_matcher(app: &ResolvedAppSpec, home: &Path) -> ProcwatchResult<WatchMatcher> {
     let mut ignore = GlobSetBuilder::new();
     for pattern in DEFAULT_WATCH_IGNORES
         .iter()
@@ -205,16 +215,58 @@ fn watch_matcher(app: &ResolvedAppSpec) -> ProcwatchResult<WatchMatcher> {
         )
     };
 
-    let home = procwatch_platform::procwatch_home();
-    let runtime_paths = ["state", "logs", "daemon", "cluster", "service"]
-        .into_iter()
-        .map(|name| home.join(name))
-        .collect();
+    // Config loading can canonicalize the app cwd while PROCWATCH_HOME still
+    // contains an alias, such as a Windows short path or macOS /tmp.
+    let mut runtime_homes = vec![home.to_path_buf()];
+    if let Ok(canonical) = home.canonicalize() {
+        if canonical != home {
+            runtime_homes.push(canonical);
+        }
+    }
     Ok(WatchMatcher {
         include,
         ignore,
-        runtime_paths,
+        runtime_homes,
     })
+}
+
+// A project may use its own directory as PROCWATCH_HOME. Ignore generated
+// files under that home, keeping e.g. service/api.ts and cluster/index.js.
+fn is_runtime_file(path: &Path) -> bool {
+    static FILES: OnceLock<GlobSet> = OnceLock::new();
+    let patterns = FILES.get_or_init(|| {
+        let mut files = GlobSetBuilder::new();
+        for pattern in [
+            "state/state.sqlite3",
+            "state/state.sqlite3-{wal,shm,journal}",
+            "state/locks/*.lock",
+            "logs/*/{out,err}.log",
+            "daemon/daemon.{log,pid,lock}",
+            "daemon/procwatch.sock",
+            "daemon/{service.out,service.err,windows-service}.log",
+            "cluster/*.addr",
+            "cluster/*.addr.*.tmp",
+            "service/{environment,metadata,procwatch-service}.json",
+            "service/environment.*.tmp",
+        ] {
+            files.add(
+                GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .case_insensitive(cfg!(windows))
+                    .build()
+                    .expect("valid Procwatch runtime file pattern"),
+            );
+        }
+        files.build().expect("valid Procwatch runtime file set")
+    });
+    if path.extension().is_some_and(|ext| {
+        ext.to_str()
+            .is_some_and(|value| value.parse::<usize>().is_ok())
+    }) {
+        let base = path.with_extension("");
+        return base.extension().is_some_and(|ext| ext == "log") && patterns.is_match(base);
+    }
+    patterns.is_match(path)
 }
 
 fn add_watch_glob(builder: &mut GlobSetBuilder, pattern: &str) -> ProcwatchResult<()> {
@@ -234,11 +286,7 @@ fn add_watch_glob(builder: &mut GlobSetBuilder, pattern: &str) -> ProcwatchResul
 
 fn watch_ignored(base: &std::path::Path, path: &std::path::Path, matcher: &WatchMatcher) -> bool {
     let relative = path.strip_prefix(base).unwrap_or(path);
-    matcher
-        .runtime_paths
-        .iter()
-        .any(|root| path.starts_with(root))
-        || matcher.ignore.is_match(relative)
+    matcher.ignore.is_match(relative)
 }
 
 fn watch_included(base: &std::path::Path, path: &std::path::Path, matcher: &WatchMatcher) -> bool {

@@ -1,6 +1,59 @@
 use super::*;
 use procwatch_core::{ExecMode, Instances, LogPolicy, RestartPolicy, WatchSpec};
 use std::collections::BTreeMap;
+
+#[test]
+fn runtime_files_are_ignored_through_both_home_paths_but_source_is_watched() {
+    let dir = temp_dir("runtime-home");
+    let alias = dir.join("alias");
+    std::fs::create_dir(&alias).unwrap();
+    let home = alias.join("..");
+    let canonical = home.canonicalize().unwrap();
+    let sources = [
+        "server.js",
+        "service/api.ts",
+        "cluster/index.js",
+        "state/store.ts",
+        "src/state/state.sqlite3",
+        "logs/web/format.js",
+        "logs/web/out.log.1.js",
+    ];
+    let outputs = [
+        "state/state.sqlite3",
+        "state/state.sqlite3-wal",
+        "state/state.sqlite3-shm",
+        "state/locks/abc.owner.lock",
+        "daemon/daemon.log",
+        "daemon/daemon.pid",
+        "logs/web/out.log",
+        "logs/web/err.log.1",
+        "cluster/web.addr",
+        "cluster/web.addr.42.tmp",
+        "service/environment.json",
+    ];
+    for file in sources.into_iter().chain(outputs) {
+        let path = home.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "start").unwrap();
+    }
+    for cwd in [&home, &canonical] {
+        let app = test_app(cwd);
+        let baseline = snapshot_with_home(&app, &home).unwrap();
+        assert_eq!(baseline.len(), sources.len(), "{baseline:?}");
+        for file in sources {
+            assert!(baseline.contains_key(Path::new(file)), "{file}");
+        }
+        for file in outputs {
+            std::fs::write(home.join(file), "new runtime output").unwrap();
+        }
+        assert_eq!(snapshot_with_home(&app, &home).unwrap(), baseline);
+        std::fs::write(home.join("service/api.ts"), "source changed").unwrap();
+        assert_ne!(snapshot_with_home(&app, &home).unwrap(), baseline);
+        std::fs::write(home.join("service/api.ts"), "start").unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn watch_snapshot_changes_for_tracked_files() {
     let dir = temp_dir("snapshot-change");
