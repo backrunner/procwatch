@@ -18,7 +18,9 @@ try {
   const npm = process.platform === "win32" ? "npm.cmd" : "npm";
   run(npm, ["pack", "--pack-destination", process.platform === "win32" ? `"${root}"` : root], { cwd: "packages/procwatch", shell: process.platform === "win32" });
   const packed = readdirSync(root).find((file) => file.endsWith(".tgz"));
-  run("tar", ["-xzf", path.join(root, packed), "-C", root]);
+  assert.ok(packed, "npm pack did not produce a tarball");
+  // GNU tar in Git Bash parses the drive letter in an absolute path as a host.
+  run("tar", ["-xzf", packed], { cwd: root });
   const wrapper = path.join(root, "package", "bin", "procwatch.js");
   const preload = path.join(root, "mock-release.mjs");
   writeFileSync(preload, `
